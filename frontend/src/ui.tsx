@@ -13,7 +13,7 @@ export function Button({ tone = "plain", className = "", ...props }: ButtonProps
   return (
     <button
       {...props}
-      className={`rounded px-3 py-1 text-sm font-medium disabled:cursor-not-allowed disabled:opacity-50 ${tones[tone]} ${className}`}
+      className={`whitespace-nowrap rounded px-3 py-1 text-sm font-medium disabled:cursor-not-allowed disabled:opacity-50 ${tones[tone]} ${className}`}
     />
   );
 }

@@ -47,6 +47,12 @@ A collection is a reading list that follows a story, an event or a writer across
 
 Under **Settings**, add Jackett or Prowlarr indexers by their Torznab address and API key, or nyaa.si by its RSS feed. A torrent found by an indexer is loaded into qBittorrent as a pack with nothing downloading; the pack index then turns on only the files the library needs. Search by hand on the **Packs** page, or leave automatic search on: a series that still misses monitored issues is searched at most twice a day and at most two matching torrents are loaded per search.
 
+## Searching
+
+- **Automatic.** Every 15 minutes CorgArr checks loaded packs and linked Suwayomi sources for monitored issues, and twice a day it searches the indexers for series that still miss issues. **Search monitored** on a series page, **Auto** on an issue row, and the **Wanted** page start the same search at once, indexers included.
+- **Interactive.** **Interactive search** on a series, or **Pick** on an issue, lists every release CorgArr can get: files in loaded packs, chapters on the Suwayomi source, and torrents the indexers return. **Grab** downloads the one you choose, even where the automatic search would choose another. **Load pack** adds an indexer result to qBittorrent with nothing downloading, so its files can be picked.
+- **Wanted** lists monitored issues that are not on disk, by series.
+
 ## How it decides what to download
 
 Each issue has a coverage: the best format on disk that contains it. For every monitored issue below the profile's cutoff, CorgArr collects the releases it knows about (indexed pack files, chapters on a linked Suwayomi source), takes the best format first, and skips anything that would not improve an issue. When a collected edition replaces single issues, the singles move to `<library>/.recycle`; nothing is deleted.

@@ -14,6 +14,7 @@ from ..metadata import base as metadata
 from ..importer import library_import
 from ..models import (FORMATS, Collection, CollectionEntry, Edition, FormatProfile, Grab, History, Indexer, Issue,
                       LibraryFile, Request, Series, Torrent, TorrentFile, User, log)
+from ..models import sort_key
 from ..parsing.filename import normalize
 from ..sources import indexers, qbittorrent, suwayomi, torrent_packs
 from ..util import safe_error
@@ -415,6 +416,133 @@ def monitor_issues(body: MonitorBody, db: Session = Depends(get_db), _: User = a
     db.commit()
     tasks.library_changed()
     return {"ok": True}
+
+
+# Search: automatic and interactive ----------------------------------------------------
+@router.post("/series/{series_id}/search")
+def search_series_now(series_id: int, db: Session = Depends(get_db), _: User = admin_dep):
+    """Automatic search: find and start downloads for every monitored issue of the series."""
+    _or_404(db.get(Series, series_id), "Series")
+    return _upstream(tasks.search_now, series_id)
+
+
+@router.post("/issues/{issue_id}/search")
+def search_issue_now(issue_id: int, db: Session = Depends(get_db), _: User = admin_dep):
+    """Automatic search for one issue, monitored or not."""
+    issue = _or_404(db.get(Issue, issue_id), "Issue")
+    return _upstream(tasks.search_now, issue.series_id, issue.id)
+
+
+@router.get("/series/{series_id}/releases")
+def series_releases(series_id: int, issue_id: int | None = None, indexers_too: bool = True,
+                    db: Session = Depends(get_db), _: User = admin_dep):
+    """Interactive search: every release CorgArr can get for a series or one issue.
+
+    'local' are ready to grab: files in loaded packs and chapters on the linked Suwayomi
+    source. 'indexer' are torrents found now; loading one makes its files appear as local.
+    """
+    series = _or_404(db.get(Series, series_id), "Series")
+    issue = _or_404(db.get(Issue, issue_id), "Issue") if issue_id else None
+    settings = get_settings(db)
+    profile = engine.profile_for(db, series)
+    cov = engine.coverage(db, series, include_pending=True)
+    numbers = {i.id: i.number for i in series.issues}
+    local, errors = [], []
+
+    def covers(ids) -> str:
+        found = sorted((n for n in (numbers.get(i) for i in ids) if n), key=lambda n: (sort_key(n) is None, sort_key(n) or 0))
+        if not found:
+            return "contents not set"
+        return f"#{found[0]}" if len(found) == 1 else f"#{found[0]} to #{found[-1]} ({len(found)})"
+
+    for c in torrent_packs.candidates(db, series):
+        if issue and issue.id not in c.issue_ids:
+            continue
+        tf = db.get(TorrentFile, int(c.ref))
+        rank = profile.rank(c.format)
+        local.append({"source": "pack", "ref": c.ref, "title": c.title.split("/")[-1], "from": tf.torrent.name,
+                      "format": c.format, "size": tf.size, "covers": covers(c.issue_ids), "issue_id": c.issue_id,
+                      "improves": any(cov.get(i, -1) < rank for i in c.issue_ids)})
+    if series.suwayomi_manga_id:
+        try:
+            for c in suwayomi.candidates(suwayomi.from_settings(settings), series):
+                if issue and c.issue_id != issue.id:
+                    continue
+                local.append({"source": "suwayomi", "ref": c.ref, "title": c.title, "from": "Suwayomi source",
+                              "format": "issue", "size": 0, "covers": covers(c.issue_ids), "issue_id": c.issue_id,
+                              "improves": cov.get(c.issue_id, -1) < profile.rank("issue")})
+        except Exception as exc:
+            errors.append(f"Suwayomi: {safe_error(exc)}")
+    local.sort(key=lambda r: (-profile.rank(r["format"]), r["title"]))
+
+    found = []
+    if indexers_too and db.query(Indexer).filter_by(enabled=True).count():
+        query = f"{series.title} {issue.number}" if issue else series.title
+        releases, indexer_errors = indexers.search(db, query)
+        errors += indexer_errors
+        loaded = {t.infohash for t in db.query(Torrent)}
+        for r in releases[:100]:
+            found.append(indexers.release_dict(r) | {"loaded": r.infohash in loaded,
+                                                     "matches": indexers.title_matches(series.title, r.title)})
+        found.sort(key=lambda r: (not r["matches"], -(r["seeders"] or 0)))
+    return {"local": local, "indexer": found, "errors": errors,
+            "has_indexers": db.query(Indexer).filter_by(enabled=True).count() > 0}
+
+
+class GrabBody(BaseModel):
+    series_id: int
+    source: str  # pack | suwayomi
+    ref: str
+    issue_id: int | None = None
+
+
+@router.post("/releases/grab")
+def grab_release(body: GrabBody, db: Session = Depends(get_db), _: User = admin_dep):
+    """Manual grab: download this release, whatever the automatic search would have chosen."""
+    series = _or_404(db.get(Series, body.series_id), "Series")
+    settings = get_settings(db)
+    if db.query(Grab).filter_by(source=body.source, ref=body.ref, status="pending").count():
+        raise HTTPException(409, "This release is downloading already")
+    with tasks._lock:
+        if body.source == "pack":
+            match = next((c for c in torrent_packs.candidates(db, series) if c.ref == body.ref), None)
+            if not match:
+                raise HTTPException(404, "This file is no longer available in a loaded pack")
+            _upstream(torrent_packs.grab, db, _qbit(db), series, match)
+        elif body.source == "suwayomi":
+            issue = _or_404(db.get(Issue, body.issue_id or 0), "Issue")
+            cand = engine.Candidate("suwayomi", body.ref, "issue", frozenset([issue.id]),
+                                    title=f"chapter {issue.number}", issue_id=issue.id)
+            _upstream(suwayomi.grab, db, suwayomi.from_settings(settings), series, [cand])
+        else:
+            raise HTTPException(422, "Source must be pack or suwayomi")
+        db.commit()
+    return {"ok": True}
+
+
+@router.get("/wanted")
+def wanted(db: Session = Depends(get_db), _: User = admin_dep):
+    """Monitored issues that are not on disk, by series."""
+    from ..models import SeriesSearch
+
+    out = []
+    for series in db.query(Series).order_by(Series.title):
+        monitored = [i for i in series.issues if i.monitored]
+        if not monitored:
+            continue
+        cov = engine.coverage(db, series)
+        pending = engine.coverage(db, series, include_pending=True)
+        missing = [i for i in monitored if cov[i.id] == -1]
+        if not missing:
+            continue
+        missing.sort(key=lambda i: (i.sort is None, i.sort or 0))
+        stamp = db.get(SeriesSearch, series.id)
+        out.append({"series_id": series.id, "title": series.title, "year": series.year, "kind": series.kind,
+                    "missing_count": len(missing), "monitored_count": len(monitored),
+                    "downloading_count": sum(1 for i in missing if pending[i.id] > -1),
+                    "numbers": [i.number for i in missing[:40]],
+                    "last_search": stamp.at.isoformat() if stamp else None})
+    return out
 
 
 # Editions ------------------------------------------------------------------------

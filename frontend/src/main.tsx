@@ -13,6 +13,7 @@ import Queue from "./pages/Queue";
 import Requests from "./pages/Requests";
 import Series from "./pages/Series";
 import Settings from "./pages/Settings";
+import Wanted from "./pages/Wanted";
 import { Button, ErrorNote } from "./ui";
 
 const UserContext = createContext<User>(null as unknown as User);
@@ -57,7 +58,7 @@ function Shell({ user }: { user: User }) {
   // Everyone lands on Discover and can follow their requests; the rest is for admins.
   const links = [
     ["/", "Discover"], ["/requests", "Requests"], ["/collections", "Collections"],
-    ...(admin ? [["/library", "Library"], ["/queue", "Queue"], ["/packs", "Packs"], ["/import", "Import"], ["/settings", "Settings"]] : []),
+    ...(admin ? [["/library", "Library"], ["/wanted", "Wanted"], ["/queue", "Queue"], ["/packs", "Packs"], ["/import", "Import"], ["/settings", "Settings"]] : []),
   ];
   return (
     <UserContext.Provider value={user}>
@@ -89,6 +90,7 @@ function Shell({ user }: { user: User }) {
               <Route path="/series/:id" element={<Series />} />
               <Route path="/requests" element={<Requests />} />
               <Route path="/collections" element={<Collections />} />
+              {admin && <Route path="/wanted" element={<Wanted />} />}
               {admin && <Route path="/queue" element={<Queue />} />}
               {admin && <Route path="/packs" element={<Packs />} />}
               {admin && <Route path="/import" element={<Import />} />}

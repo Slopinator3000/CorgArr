@@ -147,3 +147,54 @@ def test_collections_order_entries_across_series_and_export_cbl(client):
     assert "<Name>The Will &amp; Lying Cat</Name>" in cbl.text
     assert '<Book Series="Saga" Number="1" Volume="2012" Year="2012" />' in cbl.text
     assert client.get("/api/collections").json()[0]["entry_count"] == 2
+
+
+def test_interactive_search_lists_releases_and_grabs_by_hand(client, db, tmp_path, monkeypatch):
+    from conftest import FakeQBit
+    from corgarr.api import routes
+    from corgarr.models import Grab
+    from corgarr.sources import qbittorrent, torrent_packs
+    from test_packs import NAMES, TORRENT
+
+    _admin(client)
+    detail = client.post("/api/series", json={"provider": "fake", "provider_id": "7", "monitor": False}).json()
+    sid = detail["id"]
+    qb = FakeQBit(tmp_path / "dl", NAMES)
+    torrent_packs.add_pack(db, qb, "corgarr", torrent=TORRENT)
+    torrent_packs.index_pending(db, qb)
+    monkeypatch.setattr(routes, "_qbit", lambda db: qb)
+    monkeypatch.setattr(qbittorrent, "from_settings", lambda settings: qb)
+
+    # Nothing is monitored, so nothing is wanted...
+    assert client.get("/api/wanted").json() == []
+    # ...but interactive search still shows what could be grabbed: six singles and the TPB.
+    found = client.get(f"/api/series/{sid}/releases").json()
+    assert found["indexer"] == [] and found["has_indexers"] is False
+    assert [r["format"] for r in found["local"]][0] == "tpb" and len(found["local"]) == 7
+    assert found["local"][0]["covers"] == "#1 to #3 (3)"
+
+    # For one issue: its own file, and the TPB that contains it.
+    two = next(i["id"] for i in detail["issues"] if i["number"] == "2")
+    for_two = client.get(f"/api/series/{sid}/releases", params={"issue_id": two}).json()["local"]
+    assert sorted(r["format"] for r in for_two) == ["issue", "tpb"]
+
+    # Manual grab of the single, though the automatic search would take the TPB.
+    single = next(r for r in for_two if r["format"] == "issue")
+    assert client.post("/api/releases/grab", json={"series_id": sid, "source": "pack", "ref": single["ref"]}).status_code == 200
+    assert [r["name"] for r in qb.rows if r["priority"] > 0] == [NAMES[1]] and qb.started
+    assert client.post("/api/releases/grab", json={"series_id": sid, "source": "pack", "ref": single["ref"]}).status_code in (404, 409)
+    db.expire_all()
+    assert db.query(Grab).filter_by(status="pending").count() == 1
+
+    # Automatic search for one unmonitored issue grabs the best release for it: the TPB (issue 2 is on its way as a single).
+    five = next(i["id"] for i in detail["issues"] if i["number"] == "5")
+    result = client.post(f"/api/issues/{five}/search").json()
+    assert result["grabbed"] == 1 and result["still_missing"] == 0
+    assert NAMES[4] in [r["name"] for r in qb.rows if r["priority"] > 0]
+
+    # Monitoring the series makes the rest wanted; the series search grabs what is left.
+    client.patch(f"/api/series/{sid}", json={"monitored": True})
+    wanted = client.get("/api/wanted").json()[0]
+    assert wanted["missing_count"] == 6 and wanted["downloading_count"] == 2
+    result = client.post(f"/api/series/{sid}/search").json()
+    assert result["grabbed"] >= 3 and result["still_missing"] == 0

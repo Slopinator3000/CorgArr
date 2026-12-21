@@ -184,18 +184,24 @@ def title_matches(series_title: str, release_title: str) -> bool:
     return bool(want) and f" {want} " in f" {have} "
 
 
-def auto_search(db: Session, qb: QBit, category: str, series: Series) -> int:
-    """Look for packs for a series that still misses issues. Runs at most twice a day per series."""
+def auto_search(db: Session, qb: QBit, category: str, series: Series, force: bool = False,
+                query: str | None = None) -> int:
+    """Look for packs for a series that still misses issues.
+
+    The scheduled search runs at most twice a day per series. force is a search the user
+    asked for: it runs now. query narrows it, for example to one issue ("Saga 12").
+    """
     if not db.query(Indexer).filter_by(enabled=True).count():
         return 0
     stamp = db.get(SeriesSearch, series.id)
-    if stamp and (now().replace(tzinfo=None) - stamp.at.replace(tzinfo=None)).total_seconds() < SEARCH_EVERY_HOURS * 3600:
+    recent = stamp and (now().replace(tzinfo=None) - stamp.at.replace(tzinfo=None)).total_seconds() < SEARCH_EVERY_HOURS * 3600
+    if recent and not force:
         return 0
     if stamp:
         stamp.at = now()
     else:
         db.add(SeriesSearch(series_id=series.id, at=now()))
-    releases, errors = search(db, series.title)
+    releases, errors = search(db, query or series.title)
     for message in errors:
         log(db, "error", f"Indexer search failed: {message}")
     loaded = 0

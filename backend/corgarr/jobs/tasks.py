@@ -9,7 +9,7 @@ from ..config import flag, get_settings
 from ..db import SessionLocal
 from ..decision import engine
 from ..importer import pipeline
-from ..models import Edition, Grab, Issue, Series, log
+from ..models import Edition, Grab, Issue, Series, log  # noqa: F401  (Issue is used by search_now)
 from ..sources import indexers, qbittorrent, suwayomi, torrent_packs
 from ..util import safe_error
 
@@ -17,9 +17,15 @@ logger = logging.getLogger("corgarr.jobs")
 _lock = threading.Lock()  # jobs touch the same rows; run one at a time
 
 
-def search_series(db: Session, settings: dict[str, str], series: Series, qb=None, sw=None) -> int:
-    """Run the decision engine for one series and start the downloads it picks."""
-    wanted = engine.wanted_ids(series)
+def search_series(db: Session, settings: dict[str, str], series: Series, qb=None, sw=None,
+                  only: set[int] | None = None, force: bool = False, query: str | None = None) -> int:
+    """Run the decision engine for one series and start the downloads it picks.
+
+    By default it covers the monitored issues. only limits it to given issues, monitored or
+    not (a search the user asked for). force also searches the indexers now, whatever the
+    setting and however recently they were searched.
+    """
+    wanted = set(only) if only else engine.wanted_ids(series)
     if not wanted:
         return 0
     profile = engine.profile_for(db, series)
@@ -39,9 +45,32 @@ def search_series(db: Session, settings: dict[str, str], series: Series, qb=None
     suwayomi.grab(db, sw, series, [c for c in picked if c.source == "suwayomi"])
     db.commit()
     # plan() raised cov for everything it picked; what is still -1 has no known release.
-    if qb and flag(settings, "indexer_auto_search") and any(cov[i] == -1 for i in wanted):
-        indexers.auto_search(db, qb, settings["qbit_category"], series)
+    if qb and (force or flag(settings, "indexer_auto_search")) and any(cov[i] == -1 for i in wanted):
+        search_series.loaded = indexers.auto_search(db, qb, settings["qbit_category"], series, force=force, query=query)
     return len(picked)
+
+
+search_series.loaded = 0  # packs the last call loaded from indexers
+
+
+def search_now(series_id: int, issue_id: int | None = None) -> dict:
+    """A search the user asked for: one series, or one issue of it. Returns what it started."""
+    with _lock, SessionLocal() as db:
+        settings = get_settings(db)
+        series = db.get(Series, series_id)
+        qb, sw = qbittorrent.from_settings(settings), suwayomi.from_settings(settings)
+        only = query = None
+        if issue_id:
+            issue = db.get(Issue, issue_id)
+            only = {issue.id}
+            query = f"{series.title} {issue.number}"
+        search_series.loaded = 0
+        grabbed = search_series(db, settings, series, qb, sw, only=only, force=True, query=query)
+        wanted = only or engine.wanted_ids(series)
+        cov = engine.coverage(db, series, include_pending=True)
+        return {"grabbed": grabbed, "loaded": search_series.loaded,
+                "still_missing": sum(1 for i in wanted if cov.get(i, -1) == -1),
+                "qbittorrent": bool(qb), "monitored": len(wanted)}
 
 
 def search_wanted() -> int:

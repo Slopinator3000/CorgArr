@@ -4,6 +4,7 @@ import { useNavigate, useParams } from "react-router-dom";
 import { api, FORMAT_LABEL, type Edition, type Profile, type SeriesDetail } from "../api";
 import { useUser } from "../main";
 import { Badge, Button, Empty, ErrorNote, post, useAction } from "../ui";
+import ReleasePicker, { searchSummary } from "./Releases";
 
 function SuwayomiLink({ series }: { series: SeriesDetail }) {
   const keys = [["series", String(series.id)]];
@@ -142,6 +143,19 @@ export default function Series() {
   const monitor = useAction((v: { ids: number[]; on: boolean }) => post("/issues/monitor", { issue_ids: v.ids, monitored: v.on }), keys);
   const request = useAction((body: object) => post("/requests", body), [...keys, ["requests"]]);
   const remove = useAction(() => api(`/series/${id}`, { method: "DELETE" }).then(() => navigate("/")), [["series"]]);
+  // Search: automatic picks the best release itself; interactive lists them all to choose from.
+  const [picking, setPicking] = useState<"series" | { id: number; number: string } | null>(null);
+  const [found, setFound] = useState<string | null>(null);
+  const [searching, setSearching] = useState<number | "series" | null>(null);
+  const search = useAction(
+    (issueId: number | void) => {
+      setSearching(issueId ?? "series");
+      return post(issueId ? `/issues/${issueId}/search` : `/series/${id}/search`)
+        .then((r) => setFound(searchSummary(r as Parameters<typeof searchSummary>[0])))
+        .finally(() => setSearching(null));
+    },
+    [...keys, ["queue"], ["wanted"]],
+  );
 
   if (series.error) return <ErrorNote error={series.error} />;
   const s = series.data;
@@ -167,6 +181,11 @@ export default function Series() {
                 <select value={s.profile.id} onChange={(e) => patch.mutate({ profile_id: Number(e.target.value) })} aria-label="Format profile">
                   {profiles.data?.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
                 </select>
+                <Button disabled={searching !== null} title="Find and download the best release for every monitored issue"
+                  onClick={() => search.mutate()}>{searching === "series" ? "Searching…" : "Search monitored"}</Button>
+                <Button title="List every available release and choose by hand" onClick={() => setPicking(picking === "series" ? null : "series")}>
+                  Interactive search
+                </Button>
                 <Button disabled={refresh.isPending} onClick={() => refresh.mutate()}>{refresh.isPending ? "Refreshing…" : "Refresh metadata"}</Button>
                 <Button tone="danger" onClick={() => { if (confirm(`Remove "${s.title}" from CorgArr? Files on disk stay.`)) remove.mutate(); }}>
                   Remove
@@ -176,10 +195,16 @@ export default function Series() {
               <Button tone="primary" onClick={() => request.mutate({ series_id: s.id })}>Request whole series</Button>
             )}
           </div>
-          <ErrorNote error={patch.error ?? refresh.error ?? monitor.error ?? request.error ?? remove.error} />
+          <ErrorNote error={patch.error ?? refresh.error ?? monitor.error ?? request.error ?? remove.error ?? search.error} />
+          {found && <p className="mt-2 text-sm text-muted">{found}</p>}
           {request.isSuccess && <p className="mt-2 text-sm text-success">Request sent.</p>}
         </div>
       </div>
+
+      {admin && picking && (
+        <ReleasePicker key={picking === "series" ? "series" : picking.id} seriesId={s.id}
+          issue={picking === "series" ? undefined : picking} onClose={() => setPicking(null)} />
+      )}
 
       {admin && s.kind === "manga" && (<><h2>Suwayomi source</h2><SuwayomiLink series={s} /></>)}
 
@@ -199,7 +224,7 @@ export default function Series() {
         ? <Empty>The metadata source lists no {unit.toLowerCase()}s for this series.</Empty>
         : (
           <table className="w-full">
-            <thead><tr><th>{unit}</th><th>Title</th><th>Released</th><th>Status</th><th>{admin ? "Monitored" : ""}</th></tr></thead>
+            <thead><tr><th>{unit}</th><th>Title</th><th>Released</th><th>Status</th><th>{admin ? "Monitored" : ""}</th>{admin && <th>Search</th>}</tr></thead>
             <tbody>
               {s.issues.map((i) => (
                 <tr key={i.id}>
@@ -216,6 +241,18 @@ export default function Series() {
                           onChange={(e) => monitor.mutate({ ids: [i.id], on: e.target.checked })} />
                       : !i.have && !i.monitored && <Button onClick={() => request.mutate({ series_id: s.id, issue_id: i.id })}>Request</Button>}
                   </td>
+                  {admin && (
+                    <td className="whitespace-nowrap">
+                      <Button disabled={searching !== null} title={`Find and download the best release for ${unit.toLowerCase()} ${i.number}`}
+                        aria-label={`Automatic search for ${i.number}`} onClick={() => search.mutate(i.id)}>
+                        {searching === i.id ? "…" : "Auto"}
+                      </Button>{" "}
+                      <Button title={`List releases for ${unit.toLowerCase()} ${i.number} and choose by hand`} aria-label={`Interactive search for ${i.number}`}
+                        onClick={() => { setPicking({ id: i.id, number: i.number }); window.scrollTo({ top: 0, behavior: "smooth" }); }}>
+                        Pick
+                      </Button>
+                    </td>
+                  )}
                 </tr>
               ))}
             </tbody>
