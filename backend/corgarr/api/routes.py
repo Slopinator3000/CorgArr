@@ -814,6 +814,9 @@ class CollectionImport(BaseModel):
     folder_id: str
     name: str
     dry_run: bool = True
+    # Per file: the library series it belongs to, or null to keep it as the collection's own file.
+    # Files not named here are matched automatically.
+    matches: dict[str, int | None] = {}
 
 
 @router.post("/import/collection")
@@ -822,9 +825,12 @@ def import_as_collection(body: CollectionImport, db: Session = Depends(get_db), 
     try:
         folder = library_import.folder_from_id(body.folder_id)
         to_cbz = flag(get_settings(db), "convert_to_cbz")
-        return library_import.import_collection(db, folder, body.name, body.dry_run, to_cbz)
+        result = library_import.import_collection(db, folder, body.name, body.dry_run, to_cbz, body.matches)
     except ValueError as exc:
         raise HTTPException(422, str(exc))
+    if not body.dry_run:
+        tasks.library_changed()
+    return result
 
 
 # Collections -------------------------------------------------------------------------

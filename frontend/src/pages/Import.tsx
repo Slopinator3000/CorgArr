@@ -129,24 +129,82 @@ function ImportRow({ row, monitor, library, suggestion, onFind }: {
   );
 }
 
+type Step = {
+  file_id: string; file: string; position: number; title: string; series_id: number | null;
+  linked: string | null; to: string | null; converted: boolean; note: string | null;
+};
+type CollectionPlan = { collection: string; steps: Step[] };
+
 /** Offered above a folder's rows: import the whole folder, sub-folders included, as one collection. */
-function FolderAsCollection({ row, fileCount }: { row: Row; fileCount: number }) {
+function FolderAsCollection({ row, fileCount, library }: { row: Row; fileCount: number; library: SeriesSummary[] }) {
   const [open, setOpen] = useState(false);
   const guess = (row.folder.split("/").pop() ?? "").replace(/_/g, " ").replace(/[([{][^)\]}]*[)\]}]/g, " ").replace(/\s+/g, " ").trim();
   const [name, setName] = useState(guess || row.folder);
-  const [plan, setPlan] = useState<Result | null>(null);
-  const [done, setDone] = useState<Result | null>(null);
-  const body = (dry_run: boolean) => ({ folder_id: row.folder_id, name, dry_run });
-  const preview = useAction(() => post("/import/collection", body(true)).then((r) => setPlan(named(r))));
-  const run = useAction(() => post("/import/collection", body(false)).then((r) => { setDone(named(r)); setPlan(null); }),
-    [["import-folders"], ["collections"]]);
-  const named = (r: unknown) => ({ ...(r as Result), series: `the collection “${(r as { collection: string }).collection}”` });
+  // The user's own choice per file: a library series id, or null for "keep in the collection".
+  const [matches, setMatches] = useState<Record<string, number | null>>({});
+  const [plan, setPlan] = useState<CollectionPlan | null>(null);
+  const [done, setDone] = useState<CollectionPlan | null>(null);
+  const send = (dry_run: boolean, chosen = matches) =>
+    post("/import/collection", { folder_id: row.folder_id, name, dry_run, matches: chosen }) as Promise<CollectionPlan>;
+  const preview = useAction((chosen: Record<string, number | null> | void) => send(true, chosen ?? matches).then(setPlan));
+  const run = useAction(() => send(false).then((r) => { setDone(r); setPlan(null); }),
+    [["import-folders"], ["collections"], ["series"]]);
+
+  function choose(step: Step, value: string) {
+    const next = { ...matches, [step.file_id]: value === "own" ? null : Number(value) };
+    setMatches(next);
+    preview.mutate(next);  // show where the file goes with the new choice
+  }
+
+  const shown = done ?? plan;
+  const linked = shown?.steps.filter((s) => s.series_id).length ?? 0;
+  const steps = shown && (
+    <div className="mt-2 rounded border border-line bg-main p-3 text-sm">
+      <p>
+        {done ? "Imported" : "Will import"} {shown.steps.length} step(s) into the collection “{shown.collection}”:
+        {" "}{linked} linked to a library series, {shown.steps.length - linked} kept as the collection’s own files.
+      </p>
+      <div className="mt-2 max-h-96 overflow-y-auto">
+        <table className="w-full">
+          <thead><tr><th>#</th><th>File</th><th>Series match</th><th>Goes to</th></tr></thead>
+          <tbody>
+            {shown.steps.map((step) => (
+              <tr key={step.file_id}>
+                <td className="text-muted">{step.position}</td>
+                <td className="break-all text-xs">{step.file.split("/").pop()}</td>
+                <td>
+                  {done
+                    ? (step.linked ?? <span className="text-muted">Own file</span>)
+                    : (
+                      <select className="max-w-56" value={step.series_id ?? "own"} disabled={preview.isPending}
+                        onChange={(e) => choose(step, e.target.value)} aria-label={`Series for step ${step.position}`}>
+                        <option value="own">Keep as the collection’s own file</option>
+                        <optgroup label="In library">
+                          {library.map((s) => <option key={s.id} value={s.id}>{s.title}{s.year ? ` (${s.year})` : ""}</option>)}
+                        </optgroup>
+                      </select>
+                    )}
+                  {!done && step.linked && <div className="text-xs text-success">{step.linked}</div>}
+                </td>
+                <td className="break-all text-xs">
+                  {step.to}
+                  {step.converted && <span className="text-queue"> ({done ? "converted to CBZ, verified" : "will be converted to CBZ"})</span>}
+                  {step.note && <div className="text-warning">{step.note}</div>}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+
   if (done) {
     return (
       <div className="bg-dark/60 px-3 py-3">
         <div className="flex items-center gap-2 text-sm"><Badge tone="good">Imported</Badge>
           <Link className="text-primary hover:underline" to="/collections">Open Collections</Link></div>
-        <FileList result={done} done />
+        {steps}
       </div>
     );
   }
@@ -162,18 +220,20 @@ function FolderAsCollection({ row, fileCount }: { row: Row; fileCount: number })
         <div className="mt-2 flex flex-wrap items-center gap-2">
           <input className="min-w-64 flex-1" value={name} onChange={(e) => { setName(e.target.value); setPlan(null); }} aria-label="Collection name" />
           {plan
-            ? <Button tone="primary" disabled={run.isPending || plan.moved.length === 0} onClick={() => run.mutate()}>
-                {run.isPending ? "Importing…" : `Import ${plan.moved.length} file(s)`}
+            ? <Button tone="primary" disabled={run.isPending || preview.isPending || plan.steps.length === 0} onClick={() => run.mutate()}>
+                {run.isPending ? "Importing…" : `Import ${plan.steps.length} step(s)`}
               </Button>
             : <Button disabled={!name.trim() || preview.isPending} onClick={() => preview.mutate()}>{preview.isPending ? "Checking…" : "Preview"}</Button>}
-          <Button onClick={() => { setOpen(false); setPlan(null); }}>Cancel</Button>
+          <Button onClick={() => { setOpen(false); setPlan(null); setMatches({}); }}>Cancel</Button>
         </div>
       )}
       <ErrorNote error={preview.error ?? run.error} />
-      {plan && <FileList result={plan} done={false} />}
+      {steps}
       {open && !plan && (
         <p className="mt-1 text-xs text-muted">
-          Files keep their order by name, are numbered by position and move to collections/{name || "…"}/. Sub-folders are included. Nothing is matched to metadata.
+          Each file is matched twice: to its series, where it is filed as an issue like any import, and to its place in the
+          reading order. A file that fits no library series stays in collections/{name || "…"}/ as the collection’s own.
+          Add a series to the library first if you want its files filed there.
         </p>
       )}
     </div>
@@ -258,7 +318,7 @@ export default function Import() {
           return (
             <div key={rowId(row)} className="divide-y divide-line">
               {first && sameFolder.length > 1 && row.folder !== "." && (
-                <FolderAsCollection row={row} fileCount={sameFolder.reduce((n, r) => n + r.file_count, 0)} />
+                <FolderAsCollection row={row} library={library.data ?? []} fileCount={sameFolder.reduce((n, r) => n + r.file_count, 0)} />
               )}
               <ImportRow row={row} monitor={monitor} library={library.data ?? []}
                 suggestion={suggestions[rowId(row)]} onFind={(title, kind) => find(row, title, kind)} />

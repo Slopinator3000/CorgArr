@@ -41,7 +41,7 @@ Put the folders anywhere under the library folder and open **Import**. CorgArr g
 
 ## Collections
 
-A collection is a reading list that follows a story, an event or a writer across series, in story order rather than release order. Each step is either a file of its own or an issue or collected edition from the library. On the **Import** page, a folder that is a reading-order pack can be imported whole as one collection: files keep their order by name, are numbered by position and move to `collections/<name>/`. On the **Collections** page, steps can be reordered, renamed, removed, and added from the library. A collection downloads as a `.cbl` reading list, which Komga and Kavita import.
+A collection is a reading list that follows a story, an event or a writer across series, in story order rather than release order. Each step is either a file of its own or an issue or collected edition from the library. On the **Import** page, a folder that is a reading-order pack can be imported whole as one collection. Each file is matched twice: to its series, where it is filed as an issue like any import, and to its place in the reading order. A file that fits no library series stays in `collections/<name>/` as the collection's own, numbered by position. On the **Collections** page, steps can be reordered, renamed, removed, and added from the library. A collection downloads as a `.cbl` reading list, which Komga and Kavita import.
 
 ## Indexers
 

@@ -65,7 +65,8 @@ def parse(path: str) -> Parsed | None:
     p = PurePosixPath(path.replace("\\", "/"))
     if p.suffix.lower() not in EXTENSIONS:
         return None
-    stem = p.stem.replace("_", " ")
+    # "06_Infinite Crisis 01": digits and an underscore in front are a reading-order number.
+    stem = re.sub(r"^\d{1,3}_+(?=\D)", "", p.stem).replace("_", " ")
 
     tags = " ".join(_BRACKETS.findall(stem))
     year_match = _YEAR.search(tags)

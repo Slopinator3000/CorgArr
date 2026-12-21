@@ -327,3 +327,53 @@ def test_folder_becomes_a_collection_in_reading_order(db):
     import pytest
     with pytest.raises(ValueError):
         library_import.import_collection(db, ".", "Everything", dry_run=True)
+
+
+def test_collection_import_matches_files_to_series_and_to_the_collection(db, saga):
+    from corgarr.models import Collection
+
+    pack = "Saga Event (2012-2014)"
+    _touch(f"{pack}/01_Saga 001 (2012).cbz")
+    _touch(f"{pack}/02_Tie-in - The Other Story.cbz")
+    _touch(f"{pack}/03 - Saga 002 (2012).cbz")
+    _touch(f"{pack}/04_Saga 099.cbz")          # the series has no issue 99
+    _touch("Old/Saga 003.cbz")
+    library_import.run(db, saga, "Old", "saga", dry_run=False)   # issue 3 is in the library already
+    _touch(f"{pack}/05_Saga 003 (2012).cbz")
+
+    plan = library_import.import_collection(db, pack, "Saga Event", dry_run=True)
+    assert [(s["position"], s["linked"], s["to"]) for s in plan["steps"]] == [
+        (1, "Saga #1", "comics/Saga (2012)/Saga #001.cbz"),
+        (2, None, "collections/Saga Event/002 - Tie-in - The Other Story.cbz"),
+        (3, "Saga #2", "comics/Saga (2012)/Saga #002.cbz"),
+        (4, None, "collections/Saga Event/004 - Saga 099.cbz"),
+        (5, "Saga #3", None),
+    ]
+    assert "No issue 99" in plan["steps"][3]["note"] and "Already in the library" in plan["steps"][4]["note"]
+    assert db.query(Collection).count() == 0
+
+    library_import.import_collection(db, pack, "Saga Event", dry_run=False)
+    entries = db.query(Collection).one().entries
+    ids = {i.number: i.id for i in saga.issues}
+    assert [(e.position, e.issue_id, bool(e.path)) for e in entries] == [
+        (1, ids["1"], False), (2, None, True), (3, ids["2"], False), (4, None, True), (5, ids["3"], False)]
+    # Matched files are in the series folder and count as on disk there.
+    assert (env.library_dir / "comics/Saga (2012)/Saga #001.cbz").is_file()
+    cov = engine.coverage(db, saga)
+    assert [cov[i.id] >= 0 for i in saga.issues[:4]] == [True, True, True, False]
+    # The duplicate of issue 3 was not moved over the copy the library has.
+    assert (env.library_dir / pack / "05_Saga 003 (2012).cbz").is_file()
+
+
+def test_collection_import_match_can_be_overridden_per_file(db, saga):
+    pack = "Mixed Pack"
+    _touch(f"{pack}/01_Saga 001.cbz")
+    _touch(f"{pack}/02_Chapter Two 002.cbz")
+    plan = library_import.import_collection(db, pack, "Mixed", dry_run=True)
+    first, second = plan["steps"]
+    assert first["series_id"] == saga.id and second["series_id"] is None
+    # Keep the first as the collection's own file; say the second is Saga #2.
+    again = library_import.import_collection(db, pack, "Mixed", dry_run=True,
+                                             matches={first["file_id"]: None, second["file_id"]: saga.id})
+    assert [(s["linked"], s["to"]) for s in again["steps"]] == [
+        (None, "collections/Mixed/001 - Saga 001.cbz"), ("Saga #2", "comics/Saga (2012)/Saga #002.cbz")]

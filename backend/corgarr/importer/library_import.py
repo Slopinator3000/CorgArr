@@ -286,62 +286,156 @@ def collection_files(db: Session, folder: str) -> list[Path]:
     return sorted(inside, key=lambda p: _natural(p.relative_to(base).as_posix()))
 
 
-def import_collection(db: Session, folder: str, name: str, dry_run: bool, to_cbz: bool = True) -> dict:
-    """Turn a folder into a collection: its files, in file-name order, become the entries.
+_ORDER_PREFIX = re.compile(r"^\s*\d+\s*[_.)-]+\s*|^\s*\d+\s+-\s+")
 
-    Files move to collections/<name>/ and are numbered by position, so any reader shows
-    them in story order. Nothing is matched to metadata.
+
+def _parse_step(rel: Path) -> filename.Parsed | None:
+    """Parse a pack file as a comic, ignoring the reading-order number in front of its name."""
+    stem = _ORDER_PREFIX.sub("", display(rel.stem), count=1)
+    return filename.parse(f"{rel.parent.as_posix()}/{stem}{rel.suffix}")
+
+
+def _target(db: Session, series: Series, parsed: filename.Parsed | None, create: bool):
+    """Where a pack file belongs in a series: (issue, edition, format), or a reason it does not fit."""
+    if not parsed:
+        return None, None, "File name could not be read"
+    if parsed.is_collected:
+        edition = _edition_for(db, series, parsed, parsed.series, create=create)
+        return None, edition, parsed.format
+    issue = next((i for i in series.issues
+                  if i.number == (parsed.number or "") or (i.sort is not None and i.sort == sort_key(parsed.number))), None)
+    if not issue and len(series.issues) == 1 and parsed.number is None:
+        issue = series.issues[0]
+    if not issue:
+        return None, None, (f"No issue {parsed.number} in {series.title}" if parsed.number
+                            else f"No issue number in the file name, and {series.title} has several issues")
+    return issue, None, "issue"
+
+
+def import_collection(db: Session, folder: str, name: str, dry_run: bool, to_cbz: bool = True,
+                      matches: dict[str, int | None] | None = None) -> dict:
+    """Turn a folder into a collection: its files, in file-name order, become the steps.
+
+    Each file is matched twice. To its series: a file that is an issue or edition of a
+    library series is filed there, like any import, and the step links to it. To the
+    collection: the step takes the file's place in the reading order. A file that matches
+    no series stays a file of the collection's own, in collections/<name>/.
+
+    matches overrides the automatic series match per file: {file_id: series id, or None
+    to keep the file in the collection}.
     """
     from ..models import Collection, CollectionEntry
 
     name = name.strip()
     if not name:
         raise ValueError("Give the collection a name")
+    matches = matches or {}
+    base = env.library_dir / folder
     sources = collection_files(db, folder)
-    target = env.library_dir / "collections" / pipeline._safe(name)
+    own_dir = env.library_dir / "collections" / pipeline._safe(name)
     collection = db.query(Collection).filter_by(name=name).first()
     start = len(collection.entries) if collection else 0
     width = max(3, len(str(start + len(sources))))
-    moved, skipped = [], []
-    for src in sources:
-        rel = display(src.relative_to(env.library_dir).as_posix())
-        title = _entry_title(src.relative_to(env.library_dir / folder))
+    steps, claimed = [], set()
+
+    for offset, src in enumerate(sources):
+        position = start + offset + 1
+        rel_lib = src.relative_to(env.library_dir)
+        rel = display(rel_lib.as_posix())
+        file_id = folder_id(rel_lib.as_posix())
+        title = _entry_title(src.relative_to(base))
+        parsed = _parse_step(src.relative_to(base))
+        step = {"file_id": file_id, "file": rel, "position": position, "title": title,
+                "series_id": None, "linked": None, "to": None, "converted": False, "note": None}
+
+        if file_id in matches:
+            series = db.get(Series, matches[file_id]) if matches[file_id] else None
+        else:
+            series = matcher.find_series(db, parsed) if parsed else None
+        issue = edition = None
+        if series:
+            issue, edition, fmt = _target(db, series, parsed, create=not dry_run)
+            if not issue and not edition and not (dry_run and parsed and parsed.is_collected):
+                step["note"] = f"{fmt}. Kept as a file of the collection."
+                series = None
+
         zipped = convert.is_archive(src) and convert.is_zip(src)
         converting = to_cbz and convert.is_archive(src) and not zipped
         suffix = ".cbz" if zipped or converting else src.suffix.lower()
-        position = start + len(moved) + 1
-        dest = target / f"{str(position).zfill(width)} - {pipeline._safe(title)}{suffix}"
-        if dest.exists():
-            skipped.append({"file": rel, "reason": f"{dest.name} already exists"})
-            continue
-        entry = {"file": rel, "to": dest.relative_to(env.library_dir).as_posix(), "converted": converting, "title": title}
-        if dry_run:
-            moved.append(entry)
-            continue
-        if converting:
-            try:
-                convert.to_cbz(src, dest)
-            except convert.ConvertError as exc:
-                skipped.append({"file": rel, "reason": f"Not converted, left as it is: {exc}"})
-                continue
-            src.unlink()
+        moves = True
+        if series:
+            step["series_id"] = series.id
+            if issue:
+                step["linked"] = f"{series.title} #{issue.number}"
+                held = db.query(LibraryFile).filter_by(issue_id=issue.id, recycled=False).first()
+            else:
+                shown = edition or Edition(format=parsed.format, title=parsed.series, number=parsed.number)
+                step["linked"] = f"{series.title}: {shown.title}"
+                held = db.query(LibraryFile).filter_by(edition_id=edition.id, recycled=False).first() if edition else None
+            dest = pipeline.library_path(series, issue, edition or (None if issue else shown), suffix)
+            if held or dest.exists() or dest in claimed:
+                # The library has this already: the step links to it and the pack's copy stays put.
+                moves = False
+                step["note"] = "Already in the library; the step links to that copy and this file stays in place."
         else:
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(src), str(dest))
+            dest = own_dir / f"{str(position).zfill(width)} - {pipeline._safe(title)}{suffix}"
+            if dest.exists() or dest in claimed:
+                moves = False
+                step["note"] = f"{dest.name} already exists; this file stays in place."
+        if moves:
+            claimed.add(dest)
+            step["to"], step["converted"] = dest.relative_to(env.library_dir).as_posix(), converting
+        steps.append(step)
+        if dry_run:
+            continue
+
+        if moves:
+            if converting:
+                try:
+                    convert.to_cbz(src, dest)
+                except convert.ConvertError as exc:
+                    step["to"], step["converted"] = None, False
+                    step["note"] = f"Not converted, left as it is: {exc}"
+                    if not series:
+                        continue  # no file, so no step of its own
+                else:
+                    src.unlink()
+            else:
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(src), str(dest))
         if collection is None:
             collection = Collection(name=name)
             db.add(collection)
             db.flush()
-        db.add(CollectionEntry(collection_id=collection.id, position=position, title=title, path=str(dest)))
-        # A file record with no issue: it marks the file as managed, so import does not list it again.
-        db.add(LibraryFile(path=str(dest), format="issue", source="collection", size=dest.stat().st_size))
-        moved.append(entry)
-    if not dry_run:
+        placed = moves and step["to"]
+        db.add(CollectionEntry(
+            collection_id=collection.id, position=position, title=step["linked"] or title,
+            issue_id=issue.id if issue else None, edition_id=edition.id if edition else None,
+            path=str(dest) if placed and not series else None,
+        ))
+        if placed:
+            # A file record: with an issue or edition it counts as on disk; without, it only
+            # marks the file as managed so import does not list it again.
+            db.add(LibraryFile(path=str(dest), issue_id=issue.id if issue else None,
+                               edition_id=edition.id if edition else None,
+                               format=fmt if series else "issue",
+                               source="import" if series else "collection", size=dest.stat().st_size))
         db.flush()
-        _remove_empty_dirs(env.library_dir / folder)
-        for child in sorted((env.library_dir / folder).rglob("*"), reverse=True) if (env.library_dir / folder).is_dir() else []:
-            if child.is_dir():
+
+    moved = [s for s in steps if s["to"]]
+    skipped = [{"file": s["file"], "reason": s["note"]} for s in steps if not s["to"] and s["note"]]
+    if not dry_run:
+        if collection:
+            for n, entry in enumerate(sorted(collection.entries, key=lambda e: e.position), 1):
+                entry.position = n
+        if base.is_dir():
+            for child in sorted((p for p in base.rglob("*") if p.is_dir()), reverse=True):
                 _remove_empty_dirs(child)
-        log(db, "import", f"Collection '{name}': {len(moved)} file(s) imported, {len(skipped)} left in place")
+            _remove_empty_dirs(base)
+        for series in {db.get(Series, s["series_id"]) for s in steps if s["series_id"]}:
+            engine.refresh_requests(db, series)
+        linked = sum(1 for s in steps if s["series_id"])
+        log(db, "import", f"Collection '{name}': {len(steps)} step(s), {linked} linked to series, {len(moved)} file(s) moved")
         db.commit()
-    return {"collection_id": collection.id if collection else None, "collection": name, "moved": moved, "skipped": skipped}
+    return {"collection_id": collection.id if collection else None, "collection": name,
+            "steps": steps, "moved": moved, "skipped": skipped}
