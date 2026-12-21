@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
-import { useEffect, useState } from "react";
+import { useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { api, type SearchResult, type SeriesSummary } from "../api";
 import { Badge, Button, Empty, ErrorNote, post, useAction } from "../ui";
@@ -12,8 +12,12 @@ type Result = {
   series_id: number; series: string;
   moved: { file: string; to: string; converted?: boolean }[]; skipped: { file: string; reason: string }[];
 };
-
 type Scan = { rows: Row[]; skipped: { unreadable: { folder: string; error: string }[]; other_files: Record<string, number> } };
+/** What a metadata search for one row came back with. */
+type Suggestion = { state: "searching" } | { state: "done"; results: SearchResult[]; errors: string[] } | { state: "failed"; error: string };
+
+const rowId = (row: Row) => `${row.folder_id}|${row.key}`;
+const valueOf = (r: SearchResult) => (r.series_id ? `s${r.series_id}` : `${r.provider}|${r.provider_id}`);
 
 function FileList({ result, done }: { result: Result; done: boolean }) {
   return (
@@ -37,39 +41,28 @@ function FileList({ result, done }: { result: Result; done: boolean }) {
   );
 }
 
-function ImportRow({ row, monitor, search, library, onSettled }: {
-  row: Row; monitor: boolean; search: boolean; library: SeriesSummary[]; onSettled: () => void;
+function ImportRow({ row, monitor, library, suggestion, onFind }: {
+  row: Row; monitor: boolean; library: SeriesSummary[]; suggestion: Suggestion | undefined;
+  onFind: (title: string, kind: string) => void;
 }) {
   const [title, setTitle] = useState(row.title);
   const [kind, setKind] = useState(row.kind);
-  const [asked, setAsked] = useState<{ title: string; kind: string } | null>(null);
-  const [choice, setChoice] = useState(row.series_id ? `s${row.series_id}` : "");
+  const [picked, setPicked] = useState<string | null>(null);  // the user's own choice, if they made one
+  const [asIssues, setAsIssues] = useState(false);
   const [plan, setPlan] = useState<Result | null>(null);
   const [done, setDone] = useState<Result | null>(null);
 
-  useEffect(() => { if (search && !asked && !row.series_id) setAsked({ title, kind }); }, [search]);
-  const found = useQuery({
-    queryKey: ["import-suggest", asked, row.year],
-    queryFn: () => api<{ results: SearchResult[]; errors: string[] }>(
-      `/import/suggest?kind=${asked!.kind}&title=${encodeURIComponent(asked!.title)}${row.year ? `&year=${row.year}` : ""}`),
-    enabled: !!asked, staleTime: Infinity, retry: false,
-  });
-  useEffect(() => {
-    if (!asked || found.isFetching) return;
-    if (found.data?.results.length && !choice) {
-      const r = found.data.results[0];
-      setChoice(r.series_id ? `s${r.series_id}` : `${r.provider}|${r.provider_id}`);
-    }
-    onSettled();
-  }, [found.isFetching, asked]);
+  const results = suggestion?.state === "done" ? suggestion.results : [];
+  const searching = suggestion?.state === "searching";
+  // Without a choice of the user's own: the library series of the same name, else the best search result.
+  const choice = picked ?? (row.series_id ? `s${row.series_id}` : results[0] ? valueOf(results[0]) : "");
 
   const body = (dry_run: boolean) => ({
     folder_id: row.folder_id, key: row.key, monitor, dry_run, as_issues: asIssues,
-    ...(choice[0] === "s" && !choice.includes("|")
-      ? { series_id: Number(choice.slice(1)) }
-      : { provider: choice.split("|")[0], provider_id: choice.split("|")[1] }),
+    ...(choice.includes("|")
+      ? { provider: choice.split("|")[0], provider_id: choice.split("|")[1] }
+      : { series_id: Number(choice.slice(1)) }),
   });
-  const [asIssues, setAsIssues] = useState(false);
   const preview = useAction(() => post("/import", body(true)).then((r) => setPlan(r as Result)), [["series"]]);
   const run = useAction(() => post("/import", body(false)).then((r) => { setDone(r as Result); setPlan(null); }),
     [["series"], ["import-folders"]]);
@@ -85,6 +78,8 @@ function ImportRow({ row, monitor, search, library, onSettled }: {
       </div>
     );
   }
+  const nothing = suggestion?.state === "done" && results.length === 0;
+  const fresh = results.filter((r) => !r.series_id);
   return (
     <div className="px-3 py-3">
       <div className="break-all text-sm font-medium">{row.folder === "." ? "(library root)" : row.folder}</div>
@@ -95,22 +90,26 @@ function ImportRow({ row, monitor, search, library, onSettled }: {
           <option value="comic">Comic</option>
           <option value="manga">Manga</option>
         </select>
-        <Button disabled={!title.trim() || found.isFetching} onClick={() => { setChoice(""); setPlan(null); setAsked({ title: title.trim(), kind }); }}>
-          {found.isFetching ? "Searching…" : "Find match"}
+        <Button disabled={!title.trim() || searching} onClick={() => { setPicked(null); setPlan(null); onFind(title.trim(), kind); }}>
+          {searching ? "Searching…" : "Find match"}
         </Button>
-        <select className="min-w-64 flex-1" value={choice} onChange={(e) => { setChoice(e.target.value); setPlan(null); }} aria-label="Series">
-          <option value="">{asked && !found.isFetching && !found.data?.results.length ? "No match found" : "Choose a series…"}</option>
+        <select className="min-w-64 flex-1" value={choice} onChange={(e) => { setPicked(e.target.value); setPlan(null); }} aria-label="Series">
+          <option value="">{searching ? "Searching…" : nothing ? "No match found" : "Choose a series…"}</option>
+          {fresh.length > 0 && (
+            <optgroup label="Found">
+              {fresh.map((r) => (
+                <option key={valueOf(r)} value={valueOf(r)}>
+                  {[`${r.title}${r.year ? ` (${r.year})` : ""}`, r.publisher, r.issue_count != null && `${r.issue_count} issues`, r.provider]
+                    .filter(Boolean).join(" · ")}
+                </option>
+              ))}
+            </optgroup>
+          )}
           {library.length > 0 && (
             <optgroup label="In library">
               {library.map((s) => <option key={s.id} value={`s${s.id}`}>{s.title}{s.year ? ` (${s.year})` : ""}</option>)}
             </optgroup>
           )}
-          {found.data?.results.filter((r) => !r.series_id).map((r) => (
-            <option key={`${r.provider}|${r.provider_id}`} value={r.series_id ? `s${r.series_id}` : `${r.provider}|${r.provider_id}`}>
-              {[`${r.title}${r.year ? ` (${r.year})` : ""}`, r.publisher, r.issue_count != null && `${r.issue_count} issues`,
-                r.series_id ? "in library" : r.provider].filter(Boolean).join(" · ")}
-            </option>
-          ))}
         </select>
         {plan
           ? <Button tone="primary" disabled={run.isPending || plan.moved.length === 0} onClick={() => run.mutate()}>
@@ -122,8 +121,9 @@ function ImportRow({ row, monitor, search, library, onSettled }: {
         <input type="checkbox" checked={asIssues} onChange={(e) => { setAsIssues(e.target.checked); setPlan(null); }} />
         These files are single issues, not volumes or collected editions (reads “v02” or “TPB 3” as an issue number)
       </label>
-      <ErrorNote error={found.error ?? preview.error ?? run.error} />
-      {found.data?.errors.map((e) => <ErrorNote key={e} error={new Error(e)} />)}
+      {suggestion?.state === "failed" && <ErrorNote error={new Error(suggestion.error)} />}
+      {suggestion?.state === "done" && suggestion.errors.map((e) => <ErrorNote key={e} error={new Error(e)} />)}
+      <ErrorNote error={preview.error ?? run.error} />
       {plan && <FileList result={plan} done={false} />}
     </div>
   );
@@ -131,18 +131,50 @@ function ImportRow({ row, monitor, search, library, onSettled }: {
 
 export default function Import() {
   const [monitor, setMonitor] = useState(false);
-  const [allowed, setAllowed] = useState(0);  // rows that may search automatically, one at a time
+  const [suggestions, setSuggestions] = useState<Record<string, Suggestion>>({});
+  const [progress, setProgress] = useState<{ at: number; of: number } | null>(null);
+  const stop = useRef(false);
   const library = useQuery({ queryKey: ["series"], queryFn: () => api<SeriesSummary[]>("/series") });
   const scan = useQuery({ queryKey: ["import-folders"], queryFn: () => api<Scan>("/import/folders"), staleTime: Infinity });
-  const rows = { ...scan, data: scan.data?.rows };
+  const rows = scan.data?.rows;
   const skipped = scan.data?.skipped;
   const others = Object.entries(skipped?.other_files ?? {});
+
+  /** Search the metadata sources for one row and keep the answer. */
+  async function find(row: Row, title: string, kind: string) {
+    const id = rowId(row);
+    setSuggestions((s) => ({ ...s, [id]: { state: "searching" } }));
+    try {
+      const year = row.year ? `&year=${row.year}` : "";
+      const found = await api<{ results: SearchResult[]; errors: string[] }>(
+        `/import/suggest?kind=${kind}&title=${encodeURIComponent(title)}${year}`);
+      setSuggestions((s) => ({ ...s, [id]: { state: "done", ...found } }));
+    } catch (e) {
+      setSuggestions((s) => ({ ...s, [id]: { state: "failed", error: (e as Error).message } }));
+    }
+  }
+
+  /** Every row that has no match yet, one search at a time so the metadata source is not flooded. */
+  async function findAll() {
+    const todo = (rows ?? []).filter((row) => !row.series_id && suggestions[rowId(row)]?.state !== "done");
+    stop.current = false;
+    for (let i = 0; i < todo.length && !stop.current; i++) {
+      setProgress({ at: i + 1, of: todo.length });
+      await find(todo[i], todo[i].title, todo[i].kind);
+    }
+    setProgress(null);
+  }
+
   return (
     <>
       <div className="flex items-center gap-2">
         <h1 className="flex-1">Library import</h1>
-        <Button disabled={rows.isFetching} onClick={() => rows.refetch()}>{rows.isFetching ? "Scanning…" : "Scan again"}</Button>
-        <Button disabled={!rows.data?.length} onClick={() => setAllowed(1)}>Find matches for all</Button>
+        <Button disabled={scan.isFetching || !!progress} onClick={() => { setSuggestions({}); scan.refetch(); }}>
+          {scan.isFetching ? "Scanning…" : "Scan again"}
+        </Button>
+        {progress
+          ? <Button onClick={() => { stop.current = true; }}>Stop ({progress.at} of {progress.of})</Button>
+          : <Button disabled={!rows?.length} onClick={findAll}>Find matches for all</Button>}
       </div>
       <p className="mt-1 text-sm text-muted">
         Comic files in the library folder that CorgArr does not manage yet. Match each folder to a series, preview, then
@@ -152,7 +184,7 @@ export default function Import() {
         <input type="checkbox" checked={monitor} onChange={(e) => setMonitor(e.target.checked)} />
         Monitor imported series, so missing issues are searched for
       </label>
-      <ErrorNote error={rows.error} />
+      <ErrorNote error={scan.error} />
       {!!skipped?.unreadable.length && (
         <div className="mt-3 rounded border border-error-fill bg-error-fill/15 px-3 py-2 text-sm text-error">
           <p>{skipped.unreadable.length} folder(s) could not be read, so their files are not listed. The app runs as user 1000 (PUID); it needs read access.</p>
@@ -167,11 +199,11 @@ export default function Import() {
           Folders of loose page images need packing into .cbz first.
         </p>
       )}
-      {rows.data?.length === 0 && <div className="mt-4"><Empty>No comic archives are waiting for import.</Empty></div>}
+      {rows?.length === 0 && <div className="mt-4"><Empty>No comic archives are waiting for import.</Empty></div>}
       <div className="mt-4 divide-y divide-line rounded border border-line empty:hidden">
-        {rows.data?.map((row, index) => (
-          <ImportRow key={`${row.folder_id}|${row.key}`} row={row} monitor={monitor} search={index < allowed} library={library.data ?? []}
-            onSettled={() => setAllowed((n) => (n > 0 && index === n - 1 ? n + 1 : n))} />
+        {rows?.map((row) => (
+          <ImportRow key={rowId(row)} row={row} monitor={monitor} library={library.data ?? []}
+            suggestion={suggestions[rowId(row)]} onFind={(title, kind) => find(row, title, kind)} />
         ))}
       </div>
     </>
