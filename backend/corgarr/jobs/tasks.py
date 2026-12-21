@@ -11,6 +11,7 @@ from ..decision import engine
 from ..importer import pipeline
 from ..models import Edition, Grab, Issue, Series, log
 from ..sources import indexers, qbittorrent, suwayomi, torrent_packs
+from ..util import safe_error
 
 logger = logging.getLogger("corgarr.jobs")
 _lock = threading.Lock()  # jobs touch the same rows; run one at a time
@@ -54,7 +55,7 @@ def search_wanted() -> int:
             except Exception as exc:
                 db.rollback()
                 logger.exception("search failed for series %s", series.id)
-                log(db, "error", f"Search failed for '{series.title}': {exc}")
+                log(db, "error", f"Search failed for '{series.title}': {safe_error(exc)}")
                 db.commit()
         return total
 

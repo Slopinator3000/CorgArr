@@ -1,4 +1,6 @@
 import re
+import threading
+import time
 
 import httpx
 
@@ -11,6 +13,21 @@ def _strip_html(text: str | None) -> str | None:
     return re.sub(r"<[^>]+>", "", text).strip() if text else None
 
 
+class RateLimited(RuntimeError):
+    pass
+
+
+# ComicVine allows about 200 requests an hour per kind of request and blocks keys that
+# send them in bursts. Requests are spaced out, searches are remembered, and after a
+# refusal nothing more is sent for a while. Shared by every ComicVine object in the process.
+MIN_GAP = 1.2  # seconds between requests
+BACK_OFF = 15 * 60  # seconds to stay quiet after a refusal
+SEARCH_TTL = 6 * 3600
+_lock = threading.Lock()
+_state = {"last": 0.0, "blocked_until": 0.0}
+_searches: dict[str, tuple[float, list]] = {}
+
+
 class ComicVine(Provider):
     name, kind = "comicvine", "comic"
 
@@ -19,8 +36,27 @@ class ComicVine(Provider):
         self.key = api_key
 
     def _get(self, path: str, **params) -> dict:
-        r = self.http.get(f"{BASE}/{path}/", params={"api_key": self.key, "format": "json", **params})
-        r.raise_for_status()
+        with _lock:
+            wait = _state["blocked_until"] - time.time()
+            if wait > 0:
+                raise RateLimited(f"ComicVine is rate limiting this API key. Try again in about {int(wait // 60) + 1} minute(s).")
+            gap = MIN_GAP - (time.time() - _state["last"])
+            if gap > 0:
+                time.sleep(gap)
+            try:
+                r = self.http.get(f"{BASE}/{path}/", params={"api_key": self.key, "format": "json", **params})
+            except httpx.HTTPError as exc:  # never let the request address, which holds the key, into a message
+                raise RuntimeError(f"ComicVine could not be reached ({type(exc).__name__})") from None
+            finally:
+                _state["last"] = time.time()
+            if r.status_code in (420, 429):
+                _state["blocked_until"] = time.time() + BACK_OFF
+                raise RateLimited("ComicVine is rate limiting this API key (about 200 requests an hour are allowed). "
+                                  "CorgArr will wait 15 minutes before asking again.")
+        if r.status_code == 401:
+            raise RuntimeError("ComicVine refused the API key. Check it in Settings, Metadata.")
+        if r.status_code >= 400:
+            raise RuntimeError(f"ComicVine answered with an error ({r.status_code})")
         body = r.json()
         if body.get("status_code") != 1:
             raise RuntimeError(f"ComicVine: {body.get('error')}")
@@ -42,8 +78,14 @@ class ComicVine(Provider):
         )
 
     def search(self, query: str) -> list[SeriesResult]:
+        key = query.strip().lower()
+        cached = _searches.get(key)
+        if cached and time.time() - cached[0] < SEARCH_TTL:
+            return cached[1]
         body = self._get("search", resources="volume", query=query, limit=50)
-        return [SeriesResult(**self._result(v)) for v in body["results"]]
+        results = [SeriesResult(**self._result(v)) for v in body["results"]]
+        _searches[key] = (time.time(), results)
+        return results
 
     def discover(self) -> dict[str, list[SeriesResult]]:
         """Series with an issue on sale in the last two weeks. ComicVine has no trending list."""

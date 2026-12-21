@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 
 from ..models import Indexer, IndexerSeen, Series, SeriesSearch, log, now
 from ..parsing.filename import normalize
+from ..util import safe_error
 from . import torrent_packs
 from .qbittorrent import QBit
 
@@ -136,7 +137,7 @@ def search(db: Session, query: str) -> tuple[list[Release], list[str]]:
         try:
             found += search_one(indexer, query)
         except Exception as exc:
-            errors.append(f"{indexer.name}: {type(exc).__name__}: {exc}"[:300])
+            errors.append(f"{indexer.name}: {type(exc).__name__}: {safe_error(exc)}"[:300])
     found.sort(key=lambda r: -(r.seeders or 0))
     _recent.clear()
     _recent.update({(r.indexer_id, r.guid): r for r in found})
@@ -212,7 +213,7 @@ def auto_search(db: Session, qb: QBit, category: str, series: Series) -> int:
         except Exception as exc:
             db.rollback()
             db.add(IndexerSeen(guid=release.guid[:512]))  # do not retry a broken release every run
-            log(db, "error", f"Could not load '{release.title}': {exc}")
+            log(db, "error", f"Could not load '{release.title}': {safe_error(exc)}")
     db.commit()
     return loaded
 

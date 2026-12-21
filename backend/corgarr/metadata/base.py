@@ -75,7 +75,9 @@ def discover(settings: dict[str, str]) -> tuple[dict[str, list[SeriesResult]], l
                 cached = (time.time(), provider.discover())
                 _discover_cache[name] = cached
             except Exception as exc:
-                errors.append(f"{name}: {type(exc).__name__}: {exc}"[:200])
+                from ..util import safe_error
+
+                errors.append(f"{name}: {safe_error(exc)}"[:300])
                 if not cached:
                     continue
         sections.update(cached[1])

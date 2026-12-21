@@ -130,3 +130,54 @@ def test_auto_search_loads_matching_releases_once(db, saga, tmp_path, monkeypatc
     assert db.query(Torrent).count() == 1 and db.get(IndexerSeen, "g1")
     # Within the interval nothing is searched again.
     assert indexers.auto_search(db, qb, "corgarr", saga) == 0
+
+
+def test_errors_never_show_api_keys(db):
+    from corgarr.util import safe_error
+
+    raw = "Client error '420' for url 'https://comicvine.gamespot.com/api/search/?api_key=SECRET123&format=json&query=x' For more information check: https://developer.mozilla.org/x"
+    assert "SECRET123" not in safe_error(raw) and "api_key=(hidden)" in safe_error(raw) and "mozilla" not in safe_error(raw)
+    assert "KEY9" not in safe_error("GET http://prowlarr:9696/1/api?t=search&apikey=KEY9&q=saga failed")
+
+    def refuse(request: httpx.Request):
+        return httpx.Response(500)
+
+    db.add(Indexer(name="jk", kind="torznab", url="http://jackett:9117/x", api_key="TOPSECRET"))
+    db.commit()
+    real = indexers.search_one
+    try:
+        indexers.search_one = lambda indexer, q: real(indexer, q, transport=httpx.MockTransport(refuse))
+        found, errors = indexers.search(db, "saga")
+    finally:
+        indexers.search_one = real
+    assert found == [] and errors and "TOPSECRET" not in errors[0]
+
+
+def test_comicvine_backs_off_after_a_refusal_and_remembers_searches(monkeypatch):
+    import pytest
+
+    from corgarr.metadata import comicvine
+
+    calls = []
+
+    def handler(request: httpx.Request):
+        calls.append(str(request.url))
+        if "blocked" in str(request.url):
+            return httpx.Response(420)
+        return httpx.Response(200, json={"status_code": 1, "results": [{"id": 5, "name": "Saga", "start_year": "2012"}]})
+
+    monkeypatch.setattr(comicvine, "MIN_GAP", 0)
+    comicvine._state.update(last=0.0, blocked_until=0.0)
+    comicvine._searches.clear()
+    cv = comicvine.ComicVine("SECRETKEY")
+    cv.http = httpx.Client(transport=httpx.MockTransport(handler))
+
+    assert cv.search("Saga")[0].title == "Saga"
+    assert cv.search("saga ")[0].title == "Saga" and len(calls) == 1  # the second answer came from memory
+    with pytest.raises(comicvine.RateLimited) as refused:
+        cv.search("blocked")
+    assert "SECRETKEY" not in str(refused.value)
+    with pytest.raises(comicvine.RateLimited, match="Try again in about"):
+        cv.search("another")
+    assert len(calls) == 2  # nothing was sent while backing off
+    comicvine._state.update(last=0.0, blocked_until=0.0)

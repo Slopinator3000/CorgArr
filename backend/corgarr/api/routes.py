@@ -16,6 +16,7 @@ from ..models import (FORMATS, Collection, CollectionEntry, Edition, FormatProfi
                       LibraryFile, Request, Series, Torrent, TorrentFile, User, log)
 from ..parsing.filename import normalize
 from ..sources import indexers, qbittorrent, suwayomi, torrent_packs
+from ..util import safe_error
 
 router = APIRouter(prefix="/api")
 user_dep = Depends(auth.current_user)
@@ -35,7 +36,7 @@ def _upstream(fn, *args, **kwargs):
     except HTTPException:
         raise
     except Exception as exc:
-        raise HTTPException(502, f"{type(exc).__name__}: {exc}")
+        raise HTTPException(502, safe_error(exc))
 
 
 # Auth ------------------------------------------------------------------------
@@ -145,11 +146,11 @@ def test_connections(db: Session = Depends(get_db), _: User = admin_dep):
     try:
         out["qbittorrent"] = f"OK, version {qb.version()}" if qb else "Not configured"
     except Exception as exc:
-        out["qbittorrent"] = f"Failed: {exc}"
+        out["qbittorrent"] = f"Failed: {safe_error(exc)}"
     try:
         out["suwayomi"] = f"OK, {len(suwayomi.from_settings(settings).sources())} source(s)"
     except Exception as exc:
-        out["suwayomi"] = f"Failed: {exc}"
+        out["suwayomi"] = f"Failed: {safe_error(exc)}"
     return out
 
 
@@ -265,7 +266,7 @@ def search(q: str, kind: str = "comic", db: Session = Depends(get_db), _: User =
                 series_id = in_library.get((r.provider, r.provider_id))
                 found.append(asdict(r) | {"series_id": series_id, "status": status.get(series_id)})
         except Exception as exc:
-            errors.append(f"{provider.name}: {exc}")
+            errors.append(safe_error(exc))
     if kind == "comic" and not found and not errors and not any(
             p.kind == "comic" for p in metadata.providers(get_settings(db)).values()):
         errors.append("No comic metadata source is configured. Add a ComicVine API key or a Metron account in Settings.")
@@ -631,7 +632,7 @@ async def add_pack(magnet: str | None = Form(default=None), file: UploadFile | N
     except HTTPException:
         raise
     except Exception as exc:
-        raise HTTPException(502, f"qBittorrent: {exc}")
+        raise HTTPException(502, f"qBittorrent: {safe_error(exc)}")
     return _pack(db, torrent)
 
 
