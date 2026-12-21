@@ -41,7 +41,7 @@ A collected edition can only be used once CorgArr knows which issues it contains
 
 - Magnet links need qBittorrent 4.5 or later (`stopCondition=MetadataReceived`), so nothing downloads before the file list is indexed. `.torrent` uploads are added stopped on any version.
 - Torrent files are hardlinked into the library when downloads and library share a filesystem, and copied otherwise. Hardlinked files are never modified, so they keep seeding.
-- The container runs as uid 1000. The `/config` and `/library` folders must be writable by that user.
+- The app runs as `PUID:PGID` (default 1000:1000). The container fixes the ownership of `/config` at start; the `/library` folder must be writable by that user.
 - The library layout (`comics/<Series> (<Year>)/…`, `manga/<Series> (<Year>)/…`) is readable by Komga and Kavita.
 
 ## Development

@@ -30,5 +30,6 @@ ENV CORGARR_CONFIG_DIR=/config \
     CORGARR_EMBEDDED_SUWAYOMI=true
 EXPOSE 8787
 VOLUME ["/config", "/library"]
-USER suwayomi
+# The entrypoint starts as root only to fix /config ownership, then drops to PUID:PGID.
+USER root
 ENTRYPOINT ["tini", "--", "/entrypoint.sh"]
