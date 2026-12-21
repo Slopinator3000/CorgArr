@@ -12,6 +12,19 @@ class SuwayomiError(RuntimeError):
     pass
 
 
+def readable(message: str) -> str:
+    """A Suwayomi error without its Java stack trace, and in plain words where the cause is known."""
+    import re
+
+    text = re.split(r"\s+at\s+[\w.$]+\(", message, maxsplit=1)[0]
+    text = re.sub(r"^Exception while fetching data \([^)]*\)\s*:\s*", "", text)
+    text = re.sub(r"\s*\b[\w.]+(Exception|Error):.*$", "", text).strip() or message[:200]
+    if "cloudflare" in message.lower():
+        return ("This source is behind Cloudflare's bot check, which Suwayomi does not pass. "
+                "Search another source for this title.")
+    return text[:300]
+
+
 class Suwayomi:
     def __init__(self, url: str, transport=None):
         self.http = httpx.Client(base_url=url.rstrip("/"), timeout=120, transport=transport)
@@ -21,7 +34,7 @@ class Suwayomi:
         r.raise_for_status()
         body = r.json()
         if body.get("errors"):
-            raise SuwayomiError(body["errors"][0].get("message", "GraphQL error"))
+            raise SuwayomiError(readable(body["errors"][0].get("message", "GraphQL error")))
         return body["data"]
 
     def ensure_cbz(self) -> None:

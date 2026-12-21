@@ -276,3 +276,14 @@ def test_removing_a_series_can_keep_recycle_or_delete_its_files(client, db):
     assert not path.exists() and not path.parent.exists()
     # A file CorgArr has no record of is never touched.
     assert (env.library_dir / "comics" / "Kept" / "notes.txt").is_file()
+
+
+def test_suwayomi_errors_are_readable():
+    from corgarr.sources.suwayomi import readable
+
+    raw = ("Exception while fetching data (/fetchSourceManga) : Cloudflare bypass currently disabled java.io.IOException: "
+           "Cloudflare bypass currently disabled at keiyoushi.b.v.a(Unknown Source) at keiyoushi.b.v.a(Unknown Source)")
+    assert readable(raw).startswith("This source is behind Cloudflare") and "Unknown Source" not in readable(raw)
+    other = "Exception while fetching data (/fetchChapters) : HTTP error 404 java.lang.Exception: HTTP error 404 at a.b.c(Unknown Source)"
+    assert readable(other) == "HTTP error 404"
+    assert readable("Source not found") == "Source not found"
