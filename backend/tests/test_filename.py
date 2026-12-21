@@ -56,3 +56,11 @@ def test_ignores_other_files(path):
 def test_normalize():
     assert normalize("The Walking Dead") == normalize("walking dead")
     assert normalize("Spider-Man: Blue") == normalize("Spider Man Blue")
+
+
+def test_variant_label_and_folder_title():
+    p = parse("Absolute Batman (2024-)/#1 Noir Edition.cbz")
+    assert (p.series, p.number, p.extra) == ("Absolute Batman", "1", "Noir Edition")
+    p = parse("Teenage Mutant Ninja Turtles_ The Last Ronin (2020-)/#Director's Cut 1.cbz")
+    assert (p.series, p.number, p.extra) == ("Teenage Mutant Ninja Turtles The Last Ronin Director's Cut", "1", "Director's Cut")
+    assert parse("Batman 001 (2016).cbz").extra is None

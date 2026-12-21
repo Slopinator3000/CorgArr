@@ -1,7 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
-import { api, type SearchResult } from "../api";
+import { api, type SearchResult, type SeriesSummary } from "../api";
 import { Badge, Button, Empty, ErrorNote, post, useAction } from "../ui";
 
 type Row = {
@@ -34,7 +34,9 @@ function FileList({ result, done }: { result: Result; done: boolean }) {
   );
 }
 
-function ImportRow({ row, monitor, search, onSettled }: { row: Row; monitor: boolean; search: boolean; onSettled: () => void }) {
+function ImportRow({ row, monitor, search, library, onSettled }: {
+  row: Row; monitor: boolean; search: boolean; library: SeriesSummary[]; onSettled: () => void;
+}) {
   const [title, setTitle] = useState(row.title);
   const [kind, setKind] = useState(row.kind);
   const [asked, setAsked] = useState<{ title: string; kind: string } | null>(null);
@@ -94,8 +96,12 @@ function ImportRow({ row, monitor, search, onSettled }: { row: Row; monitor: boo
         </Button>
         <select className="min-w-64 flex-1" value={choice} onChange={(e) => { setChoice(e.target.value); setPlan(null); }} aria-label="Series">
           <option value="">{asked && !found.isFetching && !found.data?.results.length ? "No match found" : "Choose a series…"}</option>
-          {row.series_id && <option value={`s${row.series_id}`}>In library: {row.series}</option>}
-          {found.data?.results.filter((r) => r.series_id !== row.series_id || !r.series_id).map((r) => (
+          {library.length > 0 && (
+            <optgroup label="In library">
+              {library.map((s) => <option key={s.id} value={`s${s.id}`}>{s.title}{s.year ? ` (${s.year})` : ""}</option>)}
+            </optgroup>
+          )}
+          {found.data?.results.filter((r) => !r.series_id).map((r) => (
             <option key={`${r.provider}|${r.provider_id}`} value={r.series_id ? `s${r.series_id}` : `${r.provider}|${r.provider_id}`}>
               {[`${r.title}${r.year ? ` (${r.year})` : ""}`, r.publisher, r.issue_count != null && `${r.issue_count} issues`,
                 r.series_id ? "in library" : r.provider].filter(Boolean).join(" · ")}
@@ -118,6 +124,7 @@ function ImportRow({ row, monitor, search, onSettled }: { row: Row; monitor: boo
 export default function Import() {
   const [monitor, setMonitor] = useState(false);
   const [allowed, setAllowed] = useState(0);  // rows that may search automatically, one at a time
+  const library = useQuery({ queryKey: ["series"], queryFn: () => api<SeriesSummary[]>("/series") });
   const rows = useQuery({ queryKey: ["import-folders"], queryFn: () => api<Row[]>("/import/folders"), staleTime: Infinity });
   return (
     <>
@@ -138,7 +145,7 @@ export default function Import() {
       {rows.data?.length === 0 && <div className="mt-4"><Empty>Every comic file in the library folder is already managed.</Empty></div>}
       <div className="mt-4 divide-y divide-line rounded border border-line empty:hidden">
         {rows.data?.map((row, index) => (
-          <ImportRow key={`${row.folder_id}|${row.key}`} row={row} monitor={monitor} search={index < allowed}
+          <ImportRow key={`${row.folder_id}|${row.key}`} row={row} monitor={monitor} search={index < allowed} library={library.data ?? []}
             onSettled={() => setAllowed((n) => (n > 0 && index === n - 1 ? n + 1 : n))} />
         ))}
       </div>

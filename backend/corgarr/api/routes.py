@@ -649,16 +649,18 @@ def import_suggest(title: str, kind: str = "comic", year: int | None = None,
                    db: Session = Depends(get_db), _: User = admin_dep):
     """Metadata matches for a folder, best first: same name, then closest first year."""
     found = search(q=title, kind=kind, db=db)
-    want = sorted(normalize(title).split())
+    want = set(normalize(title).split())
 
     def score(r: dict) -> tuple:
-        # Word order is ignored: "Absolute Batman Annual 2025" is "Absolute Batman 2025 Annual".
-        same = sorted(normalize(r["title"]).split()) == want
+        # Share of words in common, whatever their order: "Absolute Batman Annual 2025"
+        # is "Absolute Batman 2025 Annual". Ties go to the closest first year.
+        have = set(normalize(r["title"]).split())
+        overlap = len(want & have) / max(len(want | have), 1)
         gap = abs((r["year"] or 0) - year) if year and r["year"] else 99
-        return (not same, gap)
+        return (-overlap, gap)
 
     found["results"].sort(key=score)
-    found["results"] = found["results"][:8]
+    found["results"] = found["results"][:20]
     return found
 
 

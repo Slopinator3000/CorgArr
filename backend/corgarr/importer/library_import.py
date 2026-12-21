@@ -174,6 +174,9 @@ def run(db: Session, series: Series, folder: str, key: str, dry_run: bool) -> di
             dest = pipeline.library_path(series, issue, edition, src.suffix)
         else:  # dry run for an edition that the import would create
             dest = pipeline.library_path(series, None, Edition(format=parsed.format, title=src.stem, number=parsed.number), src.suffix)
+        if dest != src and (dest.exists() or dest in claimed) and parsed.extra:
+            # A variant of an issue that already has a file: keep it beside the main one.
+            dest = dest.with_name(f"{dest.stem} ({pipeline._safe(parsed.extra)}){dest.suffix}")
         if dest != src and (dest.exists() or dest in claimed):
             skipped.append({"file": rel, "reason": f"{dest.name} already exists"})
             continue

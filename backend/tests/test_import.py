@@ -119,5 +119,13 @@ def test_annual_goes_to_one_issue_series_and_plain_file_beats_variant(db, saga):
     assert [m["to"] for m in done["moved"]] == ["comics/Saga 2025 Annual (2025)/Saga 2025 Annual #001.cbz"]
 
     done = library_import.run(db, saga, "Saga (2012-)", rows["Saga"].key, dry_run=False)
-    assert {m["file"] for m in done["moved"]} == {"Saga (2012-)/#1.cbz", "Saga (2012-)/#2.cbz"}
-    assert [s["file"] for s in done["skipped"]] == ["Saga (2012-)/#1 Noir Edition.cbz"]
+    assert {m["file"]: m["to"] for m in done["moved"]} == {
+        "Saga (2012-)/#1.cbz": "comics/Saga (2012)/Saga #001.cbz",
+        "Saga (2012-)/#2.cbz": "comics/Saga (2012)/Saga #002.cbz",
+        "Saga (2012-)/#1 Noir Edition.cbz": "comics/Saga (2012)/Saga #001 (Noir Edition).cbz",
+    }
+    assert done["skipped"] == []
+    # A variant found later, when issue 1 is already imported, also lands beside it.
+    _touch("Saga (2012-)/#1 Foil Variant.cbz")
+    later = library_import.run(db, saga, "Saga (2012-)", rows["Saga"].key, dry_run=False)
+    assert [m["to"] for m in later["moved"]] == ["comics/Saga (2012)/Saga #001 (Foil Variant).cbz"]

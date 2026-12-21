@@ -29,10 +29,17 @@ class Parsed:
     volume: str | None  # run or volume marker (v2, Vol. 3)
     year: int | None
     format: str  # issue | tpb | volume | hardcover | omnibus
+    extra: str | None = None  # a variant label next to the number: "Noir Edition", "Director's Cut"
 
     @property
     def is_collected(self) -> bool:
         return self.format != "issue"
+
+
+def _parent_title(p: PurePosixPath) -> str:
+    """The folder name as a series name: no brackets, and "_" (Windows' stand-in for ":") as a space."""
+    name = _BRACKETS.sub(" ", p.parent.name.replace("_", " "))
+    return re.sub(r"\s+", " ", name).strip(" -.")
 
 
 def _num(text: str) -> str:
@@ -69,7 +76,7 @@ def parse(path: str) -> Parsed | None:
             fmt = name
             break
 
-    volume = number = None
+    volume = number = extra = None
     cut = len(body)
     if m := _VOLUME.search(body):
         volume = _num(m.group(1) or m.group(2))
@@ -85,6 +92,7 @@ def parse(path: str) -> Parsed | None:
                 break
             number = _num(m2.group(1))
             cut = min(cut, m2.start())
+            extra = re.sub(r"\s+", " ", rest[m2.end():]).strip(" -.,:") or None
             break
 
     series = body[:cut]
@@ -93,21 +101,22 @@ def parse(path: str) -> Parsed | None:
     series = re.sub(r"\s+", " ", series).strip(" -.,:")
     if series.startswith("#"):
         # "Absolute Batman (2024-)/#Annual 2025.cbz": the folder holds the series name.
-        parent = _BRACKETS.sub(" ", p.parent.name).strip(" -.")
+        parent = _parent_title(p)
+        extra = extra or series.lstrip("# ")
         series = f"{parent} {series.lstrip('# ')}".strip()
     if not series:
         # "Batman/001.cbz": fall back to the folder name.
-        parent = _BRACKETS.sub(" ", p.parent.name).strip(" -.")
+        parent = _parent_title(p)
         if not parent:
             return None
         series = parent
 
     if number is None and volume is not None:
         # Only a volume marker: a collected release. The volume is its number.
-        return Parsed(series, volume, volume, year, fmt or "volume")
+        return Parsed(series, volume, volume, year, fmt or "volume", extra)
     if fmt and number is None:
-        return Parsed(series, None, volume, year, fmt)
+        return Parsed(series, None, volume, year, fmt, extra)
     if fmt and number is not None and volume is None:
         # "Saga TPB 03", "Invincible Compendium 2"
-        return Parsed(series, number, None, year, fmt)
-    return Parsed(series, number, volume, year, fmt or "issue")
+        return Parsed(series, number, None, year, fmt, extra)
+    return Parsed(series, number, volume, year, fmt or "issue", extra)
