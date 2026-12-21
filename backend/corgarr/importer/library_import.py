@@ -173,7 +173,8 @@ def _edition_for(db: Session, series: Series, parsed: filename.Parsed, stem: str
     return edition
 
 
-def run(db: Session, series: Series, folder: str, key: str, dry_run: bool, to_cbz: bool = True) -> dict:
+def run(db: Session, series: Series, folder: str, key: str, dry_run: bool, to_cbz: bool = True,
+        as_issues: bool = False) -> dict:
     """Move a row's files into the series' folder and record them. Returns what happened.
 
     With dry_run nothing on disk or in the file table changes; the result is the plan.
@@ -191,6 +192,9 @@ def run(db: Session, series: Series, folder: str, key: str, dry_run: bool, to_cb
         if not parsed:
             skipped.append({"file": rel, "reason": "File name could not be read"})
             continue
+        if as_issues and parsed.number is not None:
+            # The user says these are single issues: "v02 (HC)" is issue 2, whatever the name suggests.
+            parsed = filename.Parsed(parsed.series, parsed.number, None, parsed.year, "issue", parsed.extra)
         if parsed.is_collected:
             edition = _edition_for(db, series, parsed, src.stem, create=not dry_run)
             fmt = parsed.format

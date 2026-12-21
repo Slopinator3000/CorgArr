@@ -225,3 +225,14 @@ def test_unnumbered_editions_do_not_collide_and_missing_files_are_forgotten(db, 
     Path(files[0].path).unlink()
     pipeline.scan_library(db, get_settings(db))
     assert [f.id for f in db.query(LibraryFile)] == [files[1].id]
+
+
+def test_as_issues_override_reads_volume_names_as_issue_numbers(db, saga):
+    _touch("Wrong/Saga v02 (HC).cbz")
+    _touch("Wrong/Saga v04 (HC).cbz")
+    (row,) = library_import.scan(db)
+    default = library_import.run(db, saga, row.folder, row.key, dry_run=True)
+    assert all("(HC)" in m["to"] for m in default["moved"])
+    done = library_import.run(db, saga, row.folder, row.key, dry_run=False, as_issues=True)
+    assert sorted(m["to"] for m in done["moved"]) == ["comics/Saga (2012)/Saga #002.cbz", "comics/Saga (2012)/Saga #004.cbz"]
+    assert len(saga.editions) == 1  # no edition was invented

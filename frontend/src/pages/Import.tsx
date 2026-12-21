@@ -64,11 +64,12 @@ function ImportRow({ row, monitor, search, library, onSettled }: {
   }, [found.isFetching, asked]);
 
   const body = (dry_run: boolean) => ({
-    folder_id: row.folder_id, key: row.key, monitor, dry_run,
+    folder_id: row.folder_id, key: row.key, monitor, dry_run, as_issues: asIssues,
     ...(choice[0] === "s" && !choice.includes("|")
       ? { series_id: Number(choice.slice(1)) }
       : { provider: choice.split("|")[0], provider_id: choice.split("|")[1] }),
   });
+  const [asIssues, setAsIssues] = useState(false);
   const preview = useAction(() => post("/import", body(true)).then((r) => setPlan(r as Result)), [["series"]]);
   const run = useAction(() => post("/import", body(false)).then((r) => { setDone(r as Result); setPlan(null); }),
     [["series"], ["import-folders"]]);
@@ -117,6 +118,10 @@ function ImportRow({ row, monitor, search, library, onSettled }: {
             </Button>
           : <Button disabled={!choice || preview.isPending} onClick={() => preview.mutate()}>{preview.isPending ? "Checking…" : "Preview"}</Button>}
       </div>
+      <label className="mt-2 flex items-center gap-2 text-xs text-muted">
+        <input type="checkbox" checked={asIssues} onChange={(e) => { setAsIssues(e.target.checked); setPlan(null); }} />
+        These files are single issues, not volumes or collected editions (reads “v02” or “TPB 3” as an issue number)
+      </label>
       <ErrorNote error={found.error ?? preview.error ?? run.error} />
       {found.data?.errors.map((e) => <ErrorNote key={e} error={new Error(e)} />)}
       {plan && <FileList result={plan} done={false} />}
