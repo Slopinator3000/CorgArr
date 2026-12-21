@@ -56,6 +56,8 @@ def test_ignores_other_files(path):
 def test_normalize():
     assert normalize("The Walking Dead") == normalize("walking dead")
     assert normalize("Spider-Man: Blue") == normalize("Spider Man Blue")
+    assert normalize("Li\u2019l Battlestar Galactica") == normalize("Li'l Battlestar Galactica") == normalize("Lil Battlestar Galactica")
+    assert normalize("Assassin's Creed") == normalize("Assassins Creed")
 
 
 def test_variant_label_and_folder_title():

@@ -42,7 +42,7 @@ class ComicVine(Provider):
         )
 
     def search(self, query: str) -> list[SeriesResult]:
-        body = self._get("search", resources="volume", query=query, limit=20)
+        body = self._get("search", resources="volume", query=query, limit=50)
         return [SeriesResult(**self._result(v)) for v in body["results"]]
 
     def fetch(self, provider_id: str) -> SeriesData:

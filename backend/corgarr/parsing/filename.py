@@ -53,6 +53,7 @@ def _num(text: str) -> str:
 def normalize(title: str) -> str:
     """Comparison key for series titles."""
     title = title.lower().replace("&", " and ").replace("_", " ")
+    title = re.sub(r"(?<=\w)['\u2019\u2018](?=\w)", "", title)  # "Li'l" and "Lil" are the same word
     title = re.sub(r"[^\w\s]", " ", title)
     title = re.sub(r"\b(the|a|an)\b", " ", title)
     return re.sub(r"\s+", " ", title).strip()

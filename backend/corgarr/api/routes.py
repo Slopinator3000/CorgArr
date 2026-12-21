@@ -648,6 +648,8 @@ def import_folders(db: Session = Depends(get_db), _: User = admin_dep):
 def import_suggest(title: str, kind: str = "comic", year: int | None = None,
                    db: Session = Depends(get_db), _: User = admin_dep):
     """Metadata matches for a folder, best first: same name, then closest first year."""
+    # File names often carry curly quotes ("Li\u2019l"); metadata sites index the straight ones.
+    title = title.translate({0x2019: "'", 0x2018: "'", 0x201C: '"', 0x201D: '"'})
     found = search(q=title, kind=kind, db=db)
     want = set(normalize(title).split())
 
