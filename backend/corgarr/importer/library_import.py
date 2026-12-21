@@ -259,3 +259,89 @@ def _remove_empty_dirs(folder: Path) -> None:
         except OSError:
             return
         current = current.parent
+
+
+# Collections -----------------------------------------------------------------------
+def _natural(text: str) -> list:
+    """Sort key that orders "2" before "10": the way a reading-order pack numbers its files."""
+    return [int(part) if part.isdigit() else part.lower() for part in re.split(r"(\d+)", text)]
+
+
+def _entry_title(rel: Path) -> str:
+    """A readable title from a pack file name: leading order digits and bracketed tags removed."""
+    name = display(rel.stem).replace("_", " ")
+    name = _BRACKETS.sub(" ", name)
+    name = re.sub(r"^\s*\d+\s*[-.)]?\s*", "", name)
+    name = re.sub(r"\s+", " ", name).strip(" -.")
+    return name or display(rel.stem)
+
+
+def collection_files(db: Session, folder: str) -> list[Path]:
+    """Unmanaged comic files in a folder and everything below it, in reading order."""
+    base = (env.library_dir / folder).resolve()
+    root = env.library_dir.resolve()
+    if base == root or root not in base.parents:
+        raise ValueError("Choose a folder inside the library, not the library itself")
+    inside = [p for p in _unknown_files(db) if base in p.resolve().parents]
+    return sorted(inside, key=lambda p: _natural(p.relative_to(base).as_posix()))
+
+
+def import_collection(db: Session, folder: str, name: str, dry_run: bool, to_cbz: bool = True) -> dict:
+    """Turn a folder into a collection: its files, in file-name order, become the entries.
+
+    Files move to collections/<name>/ and are numbered by position, so any reader shows
+    them in story order. Nothing is matched to metadata.
+    """
+    from ..models import Collection, CollectionEntry
+
+    name = name.strip()
+    if not name:
+        raise ValueError("Give the collection a name")
+    sources = collection_files(db, folder)
+    target = env.library_dir / "collections" / pipeline._safe(name)
+    collection = db.query(Collection).filter_by(name=name).first()
+    start = len(collection.entries) if collection else 0
+    width = max(3, len(str(start + len(sources))))
+    moved, skipped = [], []
+    for src in sources:
+        rel = display(src.relative_to(env.library_dir).as_posix())
+        title = _entry_title(src.relative_to(env.library_dir / folder))
+        zipped = convert.is_archive(src) and convert.is_zip(src)
+        converting = to_cbz and convert.is_archive(src) and not zipped
+        suffix = ".cbz" if zipped or converting else src.suffix.lower()
+        position = start + len(moved) + 1
+        dest = target / f"{str(position).zfill(width)} - {pipeline._safe(title)}{suffix}"
+        if dest.exists():
+            skipped.append({"file": rel, "reason": f"{dest.name} already exists"})
+            continue
+        entry = {"file": rel, "to": dest.relative_to(env.library_dir).as_posix(), "converted": converting, "title": title}
+        if dry_run:
+            moved.append(entry)
+            continue
+        if converting:
+            try:
+                convert.to_cbz(src, dest)
+            except convert.ConvertError as exc:
+                skipped.append({"file": rel, "reason": f"Not converted, left as it is: {exc}"})
+                continue
+            src.unlink()
+        else:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(src), str(dest))
+        if collection is None:
+            collection = Collection(name=name)
+            db.add(collection)
+            db.flush()
+        db.add(CollectionEntry(collection_id=collection.id, position=position, title=title, path=str(dest)))
+        # A file record with no issue: it marks the file as managed, so import does not list it again.
+        db.add(LibraryFile(path=str(dest), format="issue", source="collection", size=dest.stat().st_size))
+        moved.append(entry)
+    if not dry_run:
+        db.flush()
+        _remove_empty_dirs(env.library_dir / folder)
+        for child in sorted((env.library_dir / folder).rglob("*"), reverse=True) if (env.library_dir / folder).is_dir() else []:
+            if child.is_dir():
+                _remove_empty_dirs(child)
+        log(db, "import", f"Collection '{name}': {len(moved)} file(s) imported, {len(skipped)} left in place")
+        db.commit()
+    return {"collection_id": collection.id if collection else None, "collection": name, "moved": moved, "skipped": skipped}

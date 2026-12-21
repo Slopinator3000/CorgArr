@@ -192,6 +192,33 @@ class History(Base):
     message: Mapped[str] = mapped_column(Text)
 
 
+class Collection(Base):
+    """An ordered reading list that follows a story, an event or a writer across series."""
+
+    __tablename__ = "collections"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(256), unique=True)
+    created: Mapped[datetime] = mapped_column(DateTime, default=now)
+
+    entries: Mapped[list["CollectionEntry"]] = relationship(
+        back_populates="collection", cascade="all, delete-orphan", order_by="CollectionEntry.position")
+
+
+class CollectionEntry(Base):
+    """One step of a collection: a file of its own, or an issue or edition of the library."""
+
+    __tablename__ = "collection_entries"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    collection_id: Mapped[int] = mapped_column(ForeignKey("collections.id"), index=True)
+    position: Mapped[int] = mapped_column(Integer)
+    title: Mapped[str] = mapped_column(String(512))
+    issue_id: Mapped[int | None] = mapped_column(ForeignKey("issues.id"), nullable=True)
+    edition_id: Mapped[int | None] = mapped_column(ForeignKey("editions.id"), nullable=True)
+    path: Mapped[str | None] = mapped_column(String(1024), nullable=True)  # the entry's own file
+
+    collection: Mapped[Collection] = relationship(back_populates="entries")
+
+
 class Indexer(Base):
     __tablename__ = "indexers"
     id: Mapped[int] = mapped_column(primary_key=True)

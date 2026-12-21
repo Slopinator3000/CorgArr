@@ -129,6 +129,57 @@ function ImportRow({ row, monitor, library, suggestion, onFind }: {
   );
 }
 
+/** Offered above a folder's rows: import the whole folder, sub-folders included, as one collection. */
+function FolderAsCollection({ row, fileCount }: { row: Row; fileCount: number }) {
+  const [open, setOpen] = useState(false);
+  const guess = (row.folder.split("/").pop() ?? "").replace(/_/g, " ").replace(/[([{][^)\]}]*[)\]}]/g, " ").replace(/\s+/g, " ").trim();
+  const [name, setName] = useState(guess || row.folder);
+  const [plan, setPlan] = useState<Result | null>(null);
+  const [done, setDone] = useState<Result | null>(null);
+  const body = (dry_run: boolean) => ({ folder_id: row.folder_id, name, dry_run });
+  const preview = useAction(() => post("/import/collection", body(true)).then((r) => setPlan(named(r))));
+  const run = useAction(() => post("/import/collection", body(false)).then((r) => { setDone(named(r)); setPlan(null); }),
+    [["import-folders"], ["collections"]]);
+  const named = (r: unknown) => ({ ...(r as Result), series: `the collection “${(r as { collection: string }).collection}”` });
+  if (done) {
+    return (
+      <div className="bg-dark/60 px-3 py-3">
+        <div className="flex items-center gap-2 text-sm"><Badge tone="good">Imported</Badge>
+          <Link className="text-primary hover:underline" to="/collections">Open Collections</Link></div>
+        <FileList result={done} done />
+      </div>
+    );
+  }
+  return (
+    <div className="bg-dark/60 px-3 py-2">
+      <div className="flex flex-wrap items-center gap-2 text-sm">
+        <span className="min-w-0 flex-1 break-all text-muted">
+          <b className="text-ink">{row.folder}</b>: {fileCount} file(s) in separate rows below. A reading-order pack imports better as one collection.
+        </span>
+        {!open && <Button onClick={() => setOpen(true)}>Import folder as a collection</Button>}
+      </div>
+      {open && (
+        <div className="mt-2 flex flex-wrap items-center gap-2">
+          <input className="min-w-64 flex-1" value={name} onChange={(e) => { setName(e.target.value); setPlan(null); }} aria-label="Collection name" />
+          {plan
+            ? <Button tone="primary" disabled={run.isPending || plan.moved.length === 0} onClick={() => run.mutate()}>
+                {run.isPending ? "Importing…" : `Import ${plan.moved.length} file(s)`}
+              </Button>
+            : <Button disabled={!name.trim() || preview.isPending} onClick={() => preview.mutate()}>{preview.isPending ? "Checking…" : "Preview"}</Button>}
+          <Button onClick={() => { setOpen(false); setPlan(null); }}>Cancel</Button>
+        </div>
+      )}
+      <ErrorNote error={preview.error ?? run.error} />
+      {plan && <FileList result={plan} done={false} />}
+      {open && !plan && (
+        <p className="mt-1 text-xs text-muted">
+          Files keep their order by name, are numbered by position and move to collections/{name || "…"}/. Sub-folders are included. Nothing is matched to metadata.
+        </p>
+      )}
+    </div>
+  );
+}
+
 export default function Import() {
   const [monitor, setMonitor] = useState(false);
   const [suggestions, setSuggestions] = useState<Record<string, Suggestion>>({});
@@ -201,10 +252,19 @@ export default function Import() {
       )}
       {rows?.length === 0 && <div className="mt-4"><Empty>No comic archives are waiting for import.</Empty></div>}
       <div className="mt-4 divide-y divide-line rounded border border-line empty:hidden">
-        {rows?.map((row) => (
-          <ImportRow key={rowId(row)} row={row} monitor={monitor} library={library.data ?? []}
-            suggestion={suggestions[rowId(row)]} onFind={(title, kind) => find(row, title, kind)} />
-        ))}
+        {rows?.map((row, index) => {
+          const sameFolder = rows.filter((r) => r.folder_id === row.folder_id);
+          const first = index === 0 || rows[index - 1].folder_id !== row.folder_id;
+          return (
+            <div key={rowId(row)} className="divide-y divide-line">
+              {first && sameFolder.length > 1 && row.folder !== "." && (
+                <FolderAsCollection row={row} fileCount={sameFolder.reduce((n, r) => n + r.file_count, 0)} />
+              )}
+              <ImportRow row={row} monitor={monitor} library={library.data ?? []}
+                suggestion={suggestions[rowId(row)]} onFind={(title, kind) => find(row, title, kind)} />
+            </div>
+          );
+        })}
       </div>
     </>
   );

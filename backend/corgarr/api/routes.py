@@ -1,4 +1,5 @@
 from dataclasses import asdict
+from xml.sax.saxutils import escape
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Response, UploadFile
 from pydantic import BaseModel
@@ -11,8 +12,8 @@ from ..decision import engine
 from ..jobs import tasks
 from ..metadata import base as metadata
 from ..importer import library_import
-from ..models import (FORMATS, Edition, FormatProfile, Grab, History, Indexer, Issue, LibraryFile, Request, Series,
-                      Torrent, TorrentFile, User, log)
+from ..models import (FORMATS, Collection, CollectionEntry, Edition, FormatProfile, Grab, History, Indexer, Issue,
+                      LibraryFile, Request, Series, Torrent, TorrentFile, User, log)
 from ..parsing.filename import normalize
 from ..sources import indexers, qbittorrent, suwayomi, torrent_packs
 
@@ -394,6 +395,8 @@ def delete_series(series_id: int, db: Session = Depends(get_db), _: User = admin
         {"issue_id": None, "edition_id": None, "manual": False}, synchronize_session=False)
     db.query(Grab).filter_by(series_id=series.id).delete()
     db.query(Request).filter_by(series_id=series.id).delete()
+    db.query(CollectionEntry).filter(
+        CollectionEntry.issue_id.in_(issue_ids) | CollectionEntry.edition_id.in_(edition_ids)).delete(synchronize_session=False)
     db.delete(series)
     db.commit()
     return {"ok": True}
@@ -483,6 +486,7 @@ def edition_to_issue(edition_id: int, db: Session = Depends(get_db), _: User = a
             shutil.move(str(src), str(dest))
         f.path, f.issue_id, f.edition_id, f.format = str(dest), issue.id, None, "issue"
     db.flush()  # the files belong to the issue before anything of the edition's is cleared
+    db.query(CollectionEntry).filter_by(edition_id=edition.id).update({"edition_id": None, "issue_id": issue.id})
     db.query(TorrentFile).filter_by(edition_id=edition.id).update({"edition_id": None, "manual": False})
     db.query(Grab).filter_by(edition_id=edition.id).delete()
     db.query(Request).filter_by(edition_id=edition.id).delete()
@@ -502,6 +506,7 @@ def delete_edition(edition_id: int, db: Session = Depends(get_db), _: User = adm
     if db.query(LibraryFile).filter_by(edition_id=edition.id, recycled=False).count():
         raise HTTPException(409, "This edition has a file in the library")
     db.query(TorrentFile).filter_by(edition_id=edition.id).update({"edition_id": None, "manual": False})
+    db.query(CollectionEntry).filter_by(edition_id=edition.id).delete()
     db.query(LibraryFile).filter_by(edition_id=edition.id).delete()
     db.query(Grab).filter_by(edition_id=edition.id).delete()
     db.query(Request).filter_by(edition_id=edition.id).delete()
@@ -803,6 +808,191 @@ def import_row(body: ImportBody, db: Session = Depends(get_db), _: User = admin_
             db.commit()
         tasks.library_changed()
     return result
+
+
+class CollectionImport(BaseModel):
+    folder_id: str
+    name: str
+    dry_run: bool = True
+
+
+@router.post("/import/collection")
+def import_as_collection(body: CollectionImport, db: Session = Depends(get_db), _: User = admin_dep):
+    """Import a whole folder as one collection, in file-name order. dry_run returns the plan."""
+    try:
+        folder = library_import.folder_from_id(body.folder_id)
+        to_cbz = flag(get_settings(db), "convert_to_cbz")
+        return library_import.import_collection(db, folder, body.name, body.dry_run, to_cbz)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc))
+
+
+# Collections -------------------------------------------------------------------------
+def _entry(db: Session, e: CollectionEntry, cov_cache: dict) -> dict:
+    """An entry with what it points at and whether it can be read now."""
+    from pathlib import Path
+
+    linked, have, series_id = None, False, None
+    if e.issue_id and (issue := db.get(Issue, e.issue_id)):
+        series_id = issue.series_id
+        linked = f"{issue.series.title} #{issue.number}"
+        if series_id not in cov_cache:
+            cov_cache[series_id] = engine.coverage(db, issue.series)
+        have = cov_cache[series_id].get(issue.id, -1) >= 0
+    elif e.edition_id and (edition := db.get(Edition, e.edition_id)):
+        series_id = edition.series_id
+        linked = f"{edition.series.title}: {edition.title}"
+        have = db.query(LibraryFile).filter_by(edition_id=edition.id, recycled=False).count() > 0
+    elif e.path:
+        have = Path(e.path).is_file()
+    return {"id": e.id, "position": e.position, "title": e.title, "linked": linked, "series_id": series_id,
+            "file": Path(e.path).name if e.path else None, "have": have}
+
+
+def _collection(db: Session, c: Collection, detail: bool = False) -> dict:
+    cache: dict = {}
+    entries = [_entry(db, e, cache) for e in c.entries]
+    out = {"id": c.id, "name": c.name, "entry_count": len(entries), "have_count": sum(e["have"] for e in entries)}
+    if detail:
+        out["entries"] = entries
+    return out
+
+
+def _renumber(c: Collection) -> None:
+    for n, entry in enumerate(sorted(c.entries, key=lambda e: e.position), 1):
+        entry.position = n
+
+
+class CollectionBody(BaseModel):
+    name: str
+
+
+class EntryBody(BaseModel):
+    issue_id: int | None = None
+    edition_id: int | None = None
+    title: str | None = None
+
+
+class EntryPatch(BaseModel):
+    title: str | None = None
+    move: int | None = None  # the position to move the entry to
+
+
+@router.get("/collections")
+def list_collections(db: Session = Depends(get_db), _: User = user_dep):
+    return [_collection(db, c) for c in db.query(Collection).order_by(Collection.name)]
+
+
+@router.post("/collections")
+def create_collection(body: CollectionBody, db: Session = Depends(get_db), _: User = admin_dep):
+    name = body.name.strip()
+    if not name:
+        raise HTTPException(422, "Give the collection a name")
+    if db.query(Collection).filter_by(name=name).first():
+        raise HTTPException(409, "A collection with this name exists")
+    collection = Collection(name=name)
+    db.add(collection)
+    db.commit()
+    return _collection(db, collection, detail=True)
+
+
+@router.get("/collections/{collection_id}")
+def get_collection(collection_id: int, db: Session = Depends(get_db), _: User = user_dep):
+    return _collection(db, _or_404(db.get(Collection, collection_id), "Collection"), detail=True)
+
+
+@router.patch("/collections/{collection_id}")
+def rename_collection(collection_id: int, body: CollectionBody, db: Session = Depends(get_db), _: User = admin_dep):
+    collection = _or_404(db.get(Collection, collection_id), "Collection")
+    name = body.name.strip()
+    other = db.query(Collection).filter_by(name=name).first()
+    if not name or (other and other.id != collection.id):
+        raise HTTPException(409, "Choose a name no other collection has")
+    collection.name = name
+    db.commit()
+    return _collection(db, collection, detail=True)
+
+
+@router.delete("/collections/{collection_id}")
+def delete_collection(collection_id: int, db: Session = Depends(get_db), _: User = admin_dep):
+    """Forget a collection. Its files stay on disk and its linked issues stay in the library."""
+    db.delete(_or_404(db.get(Collection, collection_id), "Collection"))
+    db.commit()
+    return {"ok": True}
+
+
+@router.post("/collections/{collection_id}/entries")
+def add_entry(collection_id: int, body: EntryBody, db: Session = Depends(get_db), _: User = admin_dep):
+    """Add an issue or edition of the library as the collection's next step."""
+    collection = _or_404(db.get(Collection, collection_id), "Collection")
+    if bool(body.issue_id) == bool(body.edition_id):
+        raise HTTPException(422, "Give one issue or one edition")
+    if body.issue_id:
+        issue = _or_404(db.get(Issue, body.issue_id), "Issue")
+        title = body.title or f"{issue.series.title} #{issue.number}"
+    else:
+        edition = _or_404(db.get(Edition, body.edition_id), "Edition")
+        title = body.title or f"{edition.series.title}: {edition.title}"
+    collection.entries.append(CollectionEntry(position=len(collection.entries) + 1, title=title,
+                                              issue_id=body.issue_id, edition_id=body.edition_id))
+    db.commit()
+    return _collection(db, collection, detail=True)
+
+
+@router.patch("/collections/entries/{entry_id}")
+def patch_entry(entry_id: int, body: EntryPatch, db: Session = Depends(get_db), _: User = admin_dep):
+    entry = _or_404(db.get(CollectionEntry, entry_id), "Entry")
+    collection = entry.collection
+    if body.title is not None and body.title.strip():
+        entry.title = body.title.strip()
+    if body.move is not None:
+        order = sorted(collection.entries, key=lambda e: e.position)
+        order.remove(entry)
+        order.insert(max(0, min(body.move - 1, len(order))), entry)
+        for n, item in enumerate(order, 1):
+            item.position = n
+    db.commit()
+    db.refresh(collection)
+    return _collection(db, collection, detail=True)
+
+
+@router.delete("/collections/entries/{entry_id}")
+def delete_entry(entry_id: int, db: Session = Depends(get_db), _: User = admin_dep):
+    """Take a step out of a collection. A file of its own stays on disk."""
+    entry = _or_404(db.get(CollectionEntry, entry_id), "Entry")
+    collection = entry.collection
+    collection.entries.remove(entry)
+    db.flush()
+    _renumber(collection)
+    db.commit()
+    db.refresh(collection)
+    return _collection(db, collection, detail=True)
+
+
+@router.get("/collections/{collection_id}/cbl")
+def collection_cbl(collection_id: int, db: Session = Depends(get_db), _: User = user_dep):
+    """The collection as a ComicRack reading list (.cbl), which Komga and Kavita import."""
+    from xml.sax.saxutils import quoteattr
+
+    collection = _or_404(db.get(Collection, collection_id), "Collection")
+    books = []
+    for e in collection.entries:
+        if e.issue_id and (issue := db.get(Issue, e.issue_id)):
+            series, number, year = issue.series.title, issue.number, issue.series.year
+        elif e.edition_id and (edition := db.get(Edition, e.edition_id)):
+            series, number, year = edition.series.title, edition.number or "1", edition.series.year
+        else:  # the entry's own file sits in a folder named after the collection, numbered by position
+            series, number, year = collection.name, str(e.position), None
+        attrs = f"Series={quoteattr(series)} Number={quoteattr(str(number))}"
+        if year:
+            attrs += f' Volume="{year}" Year="{year}"'
+        books.append(f"    <Book {attrs} />")
+    xml = ('<?xml version="1.0" encoding="utf-8"?>\n<ReadingList xmlns:xsd="http://www.w3.org/2001/XMLSchema" '
+           'xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">\n'
+           f"  <Name>{escape(collection.name)}</Name>\n  <Books>\n" + "\n".join(books) + "\n  </Books>\n  <Matchers />\n</ReadingList>\n")
+    safe = "".join(ch if ch.isalnum() or ch in " -_" else "_" for ch in collection.name).strip() or "collection"
+    return Response(xml, media_type="application/xml",
+                    headers={"Content-Disposition": f'attachment; filename="{safe}.cbl"'})
 
 
 # Indexers ----------------------------------------------------------------------------

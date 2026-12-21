@@ -122,3 +122,28 @@ def test_edition_filed_by_mistake_becomes_an_issue(client, db):
     assert not path.exists() and (path.parent / "Saga #002.cbz").is_file()
     db.expire_all()
     assert Path(db.query(LibraryFile).one().path).name == "Saga #002.cbz"
+
+
+def test_collections_order_entries_across_series_and_export_cbl(client):
+    _admin(client)
+    detail = client.post("/api/series", json={"provider": "fake", "provider_id": "7"}).json()
+    one, two = detail["issues"][0]["id"], detail["issues"][1]["id"]
+    made = client.post("/api/collections", json={"name": "The Will & Lying Cat"}).json()
+    assert client.post("/api/collections", json={"name": "The Will & Lying Cat"}).status_code == 409
+    cid = made["id"]
+    client.post(f"/api/collections/{cid}/entries", json={"issue_id": two})
+    client.post(f"/api/collections/{cid}/entries", json={"issue_id": one})
+    got = client.post(f"/api/collections/{cid}/entries", json={"edition_id": detail["editions"][0]["id"]}).json()
+    assert [e["linked"] for e in got["entries"]] == ["Saga #2", "Saga #1", "Saga: Saga Vol. 1"]
+
+    last = got["entries"][2]["id"]
+    moved = client.patch(f"/api/collections/entries/{last}", json={"move": 1}).json()
+    assert [(e["position"], e["linked"]) for e in moved["entries"]] == [(1, "Saga: Saga Vol. 1"), (2, "Saga #2"), (3, "Saga #1")]
+    after = client.delete(f"/api/collections/entries/{moved['entries'][1]['id']}").json()
+    assert [(e["position"], e["linked"]) for e in after["entries"]] == [(1, "Saga: Saga Vol. 1"), (2, "Saga #1")]
+
+    cbl = client.get(f"/api/collections/{cid}/cbl")
+    assert cbl.headers["content-type"].startswith("application/xml")
+    assert "<Name>The Will &amp; Lying Cat</Name>" in cbl.text
+    assert '<Book Series="Saga" Number="1" Volume="2012" Year="2012" />' in cbl.text
+    assert client.get("/api/collections").json()[0]["entry_count"] == 2

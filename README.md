@@ -39,6 +39,10 @@ Everyone lands on **Discover**: trending and popular manga from AniList, comics 
 
 Put the folders anywhere under the library folder and open **Import**. CorgArr groups the comic files it does not manage yet by folder and series name, suggests a metadata match for each group, and shows a preview. Importing moves and renames the files into the series folder and marks those issues as on disk. Files that match nothing stay where they are.
 
+## Collections
+
+A collection is a reading list that follows a story, an event or a writer across series, in story order rather than release order. Each step is either a file of its own or an issue or collected edition from the library. On the **Import** page, a folder that is a reading-order pack can be imported whole as one collection: files keep their order by name, are numbered by position and move to `collections/<name>/`. On the **Collections** page, steps can be reordered, renamed, removed, and added from the library. A collection downloads as a `.cbl` reading list, which Komga and Kavita import.
+
 ## Indexers
 
 Under **Settings**, add Jackett or Prowlarr indexers by their Torznab address and API key, or nyaa.si by its RSS feed. A torrent found by an indexer is loaded into qBittorrent as a pack with nothing downloading; the pack index then turns on only the files the library needs. Search by hand on the **Packs** page, or leave automatic search on: a series that still misses monitored issues is searched at most twice a day and at most two matching torrents are loaded per search.

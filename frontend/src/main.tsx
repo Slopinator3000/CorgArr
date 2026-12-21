@@ -4,6 +4,7 @@ import { createRoot } from "react-dom/client";
 import { BrowserRouter, NavLink, Route, Routes } from "react-router-dom";
 import { api, type User } from "./api";
 import "./index.css";
+import Collections from "./pages/Collections";
 import Discover from "./pages/Discover";
 import Import from "./pages/Import";
 import Library from "./pages/Library";
@@ -55,7 +56,7 @@ function Shell({ user }: { user: User }) {
   const signOut = async () => { await api("/auth/logout", { method: "POST" }); client.clear(); window.location.assign("/"); };
   // Everyone lands on Discover and can follow their requests; the rest is for admins.
   const links = [
-    ["/", "Discover"], ["/requests", "Requests"],
+    ["/", "Discover"], ["/requests", "Requests"], ["/collections", "Collections"],
     ...(admin ? [["/library", "Library"], ["/queue", "Queue"], ["/packs", "Packs"], ["/import", "Import"], ["/settings", "Settings"]] : []),
   ];
   return (
@@ -87,6 +88,7 @@ function Shell({ user }: { user: User }) {
               {admin && <Route path="/library" element={<Library />} />}
               <Route path="/series/:id" element={<Series />} />
               <Route path="/requests" element={<Requests />} />
+              <Route path="/collections" element={<Collections />} />
               {admin && <Route path="/queue" element={<Queue />} />}
               {admin && <Route path="/packs" element={<Packs />} />}
               {admin && <Route path="/import" element={<Import />} />}

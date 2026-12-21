@@ -292,3 +292,38 @@ def test_extraction_errors_are_accepted_only_when_every_page_is_sound(db, saga, 
     with pytest.raises(convert.ConvertError, match="Page p2.png could not be extracted"):
         convert.to_cbz(src, tmp_path / "missing.cbz")
     assert not (tmp_path / "bad.cbz").exists() and not list(tmp_path.glob("*.part"))
+
+
+def test_folder_becomes_a_collection_in_reading_order(db):
+    from corgarr.models import Collection
+
+    pack = "Infinite Crisis (Ultimate Collection) (2005-2006)"
+    _touch(f"{pack}/06_Prelude to Infinite Crisis 10 Villains United.cbz")
+    _touch(f"{pack}/06_Prelude to Infinite Crisis 02 Teen Titan - Death of Donna Troy.cbz")
+    _touch(f"{pack}/07_Infinite Crisis 01 (2005) (digital).cbz")
+    _touch(f"{pack}/Extras/01 Secret Files.cbz")
+    _touch("Elsewhere/Saga 001.cbz")
+
+    plan = library_import.import_collection(db, pack, "Infinite Crisis", dry_run=True)
+    assert [m["title"] for m in plan["moved"]] == [
+        "Prelude to Infinite Crisis 02 Teen Titan - Death of Donna Troy",
+        "Prelude to Infinite Crisis 10 Villains United",  # 10 after 2: numbers sort as numbers
+        "Infinite Crisis 01",
+        "Secret Files",
+    ]
+    assert db.query(Collection).count() == 0 and (env.library_dir / pack).is_dir()
+
+    done = library_import.import_collection(db, pack, "Infinite Crisis", dry_run=False)
+    assert [m["to"] for m in done["moved"]][:2] == [
+        "collections/Infinite Crisis/001 - Prelude to Infinite Crisis 02 Teen Titan - Death of Donna Troy.cbz",
+        "collections/Infinite Crisis/002 - Prelude to Infinite Crisis 10 Villains United.cbz",
+    ]
+    collection = db.query(Collection).one()
+    assert [e.position for e in collection.entries] == [1, 2, 3, 4]
+    assert not (env.library_dir / pack).exists()  # emptied, so removed
+    # The files are managed now: the import page no longer lists them, and other folders are untouched.
+    assert [r.folder for r in library_import.scan(db)] == ["Elsewhere"]
+
+    import pytest
+    with pytest.raises(ValueError):
+        library_import.import_collection(db, ".", "Everything", dry_run=True)
