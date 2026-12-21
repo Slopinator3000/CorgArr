@@ -204,3 +204,24 @@ def test_conversion_to_cbz_is_verified_and_failures_keep_the_original(db, saga):
     assert sorted(p.name for p in new.parent.iterdir()) == ["Saga #001.cbz"]
     cov = __import__("corgarr.decision.engine", fromlist=["x"]).coverage(db, saga)
     assert [cov[i.id] for i in saga.issues[:3]] == [0, -1, -1]
+
+
+def test_unnumbered_editions_do_not_collide_and_missing_files_are_forgotten(db, saga):
+    from corgarr.config import get_settings
+    from corgarr.importer import pipeline
+
+    _touch("Trades/Saga - The Long Road (TPB) (2014).cbz")
+    _touch("Trades/Saga - Another Story (TPB) (2015).cbz")
+    rows = library_import.scan(db)
+    assert len(rows) == 2
+    for row in rows:
+        done = library_import.run(db, saga, row.folder, row.key, dry_run=False)
+        assert len(done["moved"]) == 1 and done["skipped"] == []
+    files = db.query(LibraryFile).all()
+    assert len(files) == 2 and len({f.edition_id for f in files}) == 2
+
+    # A file removed by hand: the next library scan drops its record.
+    from pathlib import Path
+    Path(files[0].path).unlink()
+    pipeline.scan_library(db, get_settings(db))
+    assert [f.id for f in db.query(LibraryFile)] == [files[1].id]

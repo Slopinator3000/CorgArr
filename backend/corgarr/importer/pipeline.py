@@ -144,10 +144,37 @@ def recycle(db: Session, files: list[LibraryFile]) -> None:
         log(db, "upgrade", f"Recycled {src.name}: a better format now covers it")
 
 
+def forget_missing(db: Session) -> int:
+    """Drop records of library files that are no longer on disk (moved or deleted by hand)."""
+    try:
+        if not any(env.library_dir.iterdir()):
+            return 0  # an empty library folder means the share is not mounted, not that all is gone
+    except OSError:
+        return 0
+    records = db.query(LibraryFile).filter(LibraryFile.recycled.is_(False)).all()
+    gone = []
+    for record in records:
+        try:
+            if not Path(record.path).exists():
+                gone.append(record)
+        except OSError:
+            pass
+    if len(records) > 10 and len(gone) > len(records) / 2:
+        log(db, "error", f"Library scan: {len(gone)} of {len(records)} files look missing. "
+                         "Nothing was removed; check that the library share is mounted.")
+        return 0
+    for record in gone:
+        log(db, "scan", f"File is gone, record removed: {Path(record.path).name}")
+        db.delete(record)
+    db.flush()
+    return len(gone)
+
+
 def scan_library(db: Session, settings: dict[str, str]) -> int:
     """Pick up files already in the library folder that the database does not know."""
     from ..parsing import filename, matcher
 
+    removed = forget_missing(db)
     known = {f.path for f in db.query(LibraryFile.path)}
     added = 0
     for path in env.library_dir.rglob("*"):

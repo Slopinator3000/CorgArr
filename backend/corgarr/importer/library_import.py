@@ -149,7 +149,15 @@ def _row_files(db: Session, folder: str, key: str) -> list[Path]:
 
 
 def _edition_for(db: Session, series: Series, parsed: filename.Parsed, stem: str, create: bool) -> Edition | None:
-    same_number = [e for e in series.editions if e.number == parsed.number]
+    if parsed.number is None:
+        # Unnumbered editions are told apart by name; two of them are never the same edition.
+        key = filename.normalize(parsed.series)
+        for edition in series.editions:
+            if edition.number is None and edition.format == parsed.format and filename.normalize(edition.title) == key:
+                return edition
+        same_number = []
+    else:
+        same_number = [e for e in series.editions if e.number == parsed.number]
     for edition in same_number:
         if edition.format == parsed.format:
             return edition
@@ -158,7 +166,7 @@ def _edition_for(db: Session, series: Series, parsed: filename.Parsed, stem: str
     if not create:
         return None
     label = pipeline.FORMAT_LABEL.get(parsed.format, parsed.format)
-    title = f"{series.title} {label} {parsed.number}" if parsed.number else stem
+    title = f"{series.title} {label} {parsed.number}" if parsed.number else parsed.series
     edition = Edition(format=parsed.format, title=title, number=parsed.number)
     series.editions.append(edition)
     db.flush()
@@ -202,7 +210,7 @@ def run(db: Session, series: Series, folder: str, key: str, dry_run: bool, to_cb
         if edition or issue:
             dest = pipeline.library_path(series, issue, edition, suffix)
         else:  # dry run for an edition that the import would create
-            dest = pipeline.library_path(series, None, Edition(format=parsed.format, title=src.stem, number=parsed.number), suffix)
+            dest = pipeline.library_path(series, None, Edition(format=parsed.format, title=parsed.series, number=parsed.number), suffix)
         if dest != src and (dest.exists() or dest in claimed) and parsed.extra:
             # A variant of an issue that already has a file: keep it beside the main one.
             dest = dest.with_name(f"{dest.stem} ({pipeline._safe(parsed.extra)}){dest.suffix}")

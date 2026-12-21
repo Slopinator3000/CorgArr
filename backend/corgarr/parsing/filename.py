@@ -19,7 +19,8 @@ _OF = re.compile(r"\s*\(?\bof\s+\d+\)?", re.I)
 # "Absolute" alone is not a format: DC's Absolute Batman, Absolute Power etc. are ordinary series.
 _FORMAT_WORDS = [
     ("omnibus", re.compile(r"\b(omnibus|absolute edition|compendium|library edition)\b", re.I)),
-    ("hardcover", re.compile(r"\b(hc|hardcover|deluxe|ohc)\b", re.I)),
+    # "Deluxe" alone is not a format: The Walking Dead Deluxe is a series of single issues.
+    ("hardcover", re.compile(r"\b(hc|hardcover|deluxe edition|ohc)\b", re.I)),
     ("tpb", re.compile(r"\b(tpb|trade paperback|collected edition|gn|graphic novel)\b", re.I)),
 ]
 
@@ -69,8 +70,11 @@ def parse(path: str) -> Parsed | None:
     tags = " ".join(_BRACKETS.findall(stem))
     year_match = _YEAR.search(tags)
     year = int(year_match.group(1)) if year_match else None
+    # "03 (of 05)": an issue of a limited series, whatever edition words the name carries.
+    limited = bool(re.search(r"\d\s*\(?\s*of\s+\d+", stem, re.I))
     body = _BRACKETS.sub(" ", stem)
     body = _OF.sub(" ", body)
+    body = re.sub(r"[()\[\]{}]", " ", body)  # a bracket left without its partner
     body = re.sub(r"\s+", " ", body).strip(" -.")
 
     fmt = None
@@ -114,6 +118,8 @@ def parse(path: str) -> Parsed | None:
             return None
         series = parent
 
+    if limited and number is not None:
+        return Parsed(series, number, volume, year, "issue", extra)
     if number is None and volume is not None:
         # Only a volume marker: a collected release. The volume is its number.
         return Parsed(series, volume, volume, year, fmt or "volume", extra)
