@@ -99,3 +99,25 @@ def test_names_that_are_not_utf8():
     import pytest
     with pytest.raises(ValueError):
         library_import.folder_from_id("%%%")
+
+
+def test_annual_goes_to_one_issue_series_and_plain_file_beats_variant(db, saga):
+    from corgarr.models import Issue, Series
+
+    annual = Series(kind="comic", title="Saga 2025 Annual", year=2025, provider="test", provider_id="2")
+    annual.issues = [Issue(number="1", sort=1.0)]
+    db.add(annual)
+    db.commit()
+    _touch("Saga (2012-)/#Annual 2025.cbz")
+    _touch("Saga (2012-)/#1 Noir Edition.cbz")
+    _touch("Saga (2012-)/#1.cbz")
+    _touch("Saga (2012-)/#2.cbz")
+    rows = {r.title: r for r in library_import.scan(db)}
+    assert set(rows) == {"Saga", "Saga Annual 2025"}
+
+    done = library_import.run(db, annual, "Saga (2012-)", rows["Saga Annual 2025"].key, dry_run=False)
+    assert [m["to"] for m in done["moved"]] == ["comics/Saga 2025 Annual (2025)/Saga 2025 Annual #001.cbz"]
+
+    done = library_import.run(db, saga, "Saga (2012-)", rows["Saga"].key, dry_run=False)
+    assert {m["file"] for m in done["moved"]} == {"Saga (2012-)/#1.cbz", "Saga (2012-)/#2.cbz"}
+    assert [s["file"] for s in done["skipped"]] == ["Saga (2012-)/#1 Noir Edition.cbz"]

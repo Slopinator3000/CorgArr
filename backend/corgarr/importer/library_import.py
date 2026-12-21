@@ -149,7 +149,8 @@ def run(db: Session, series: Series, folder: str, key: str, dry_run: bool) -> di
     by_number = {i.number: i for i in series.issues}
     by_sort = {i.sort: i for i in series.issues if i.sort is not None}
     claimed: set[Path] = set()
-    sources = _row_files(db, folder, key)
+    # Shortest name first: of "#1.cbz" and "#1 Noir Edition.cbz" the plain one becomes issue 1.
+    sources = sorted(_row_files(db, folder, key), key=lambda p: (len(p.stem), p.name))
     for src in sources:
         rel = display(src.relative_to(env.library_dir).as_posix())
         parsed = filename.parse(rel)
@@ -163,6 +164,8 @@ def run(db: Session, series: Series, folder: str, key: str, dry_run: bool) -> di
         else:
             issue = by_number.get(parsed.number or "") or by_sort.get(sort_key(parsed.number))
             fmt = "issue"
+            if not issue and len(series.issues) == 1 and (parsed.number is None or len(sources) == 1):
+                issue = series.issues[0]  # an annual, special or one-shot: one file for a one-issue series
             if not issue:
                 what = f"No issue {parsed.number} in the metadata" if parsed.number else "No issue number in the file name"
                 skipped.append({"file": rel, "reason": what})

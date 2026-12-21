@@ -649,10 +649,11 @@ def import_suggest(title: str, kind: str = "comic", year: int | None = None,
                    db: Session = Depends(get_db), _: User = admin_dep):
     """Metadata matches for a folder, best first: same name, then closest first year."""
     found = search(q=title, kind=kind, db=db)
-    want = normalize(title)
+    want = sorted(normalize(title).split())
 
     def score(r: dict) -> tuple:
-        same = normalize(r["title"]) == want
+        # Word order is ignored: "Absolute Batman Annual 2025" is "Absolute Batman 2025 Annual".
+        same = sorted(normalize(r["title"]).split()) == want
         gap = abs((r["year"] or 0) - year) if year and r["year"] else 99
         return (not same, gap)
 

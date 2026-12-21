@@ -79,6 +79,10 @@ def parse(path: str) -> Parsed | None:
     rest = rest.rstrip()
     for pattern in (_HASH, _CHAPTER, _TRAILING):
         if m2 := pattern.search(rest):
+            if pattern is _TRAILING and _YEAR.fullmatch(m2.group(1)):
+                # "Annual 2025", "Special 2024": a year in the title, not issue 2025.
+                year = year or int(m2.group(1))
+                break
             number = _num(m2.group(1))
             cut = min(cut, m2.start())
             break
@@ -87,6 +91,10 @@ def parse(path: str) -> Parsed | None:
     for _, pattern in _FORMAT_WORDS:
         series = pattern.sub(" ", series)
     series = re.sub(r"\s+", " ", series).strip(" -.,:")
+    if series.startswith("#"):
+        # "Absolute Batman (2024-)/#Annual 2025.cbz": the folder holds the series name.
+        parent = _BRACKETS.sub(" ", p.parent.name).strip(" -.")
+        series = f"{parent} {series.lstrip('# ')}".strip()
     if not series:
         # "Batman/001.cbz": fall back to the folder name.
         parent = _BRACKETS.sub(" ", p.parent.name).strip(" -.")
