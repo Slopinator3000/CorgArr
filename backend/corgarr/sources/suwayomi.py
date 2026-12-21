@@ -1,0 +1,148 @@
+"""Suwayomi-Server source. Talks to the headless server over its GraphQL API."""
+from pathlib import Path
+
+import httpx
+from sqlalchemy.orm import Session
+
+from ..decision.engine import Candidate
+from ..models import Grab, Series, log
+
+
+class SuwayomiError(RuntimeError):
+    pass
+
+
+class Suwayomi:
+    def __init__(self, url: str, transport=None):
+        self.http = httpx.Client(base_url=url.rstrip("/"), timeout=120, transport=transport)
+
+    def gql(self, query: str, variables: dict | None = None) -> dict:
+        r = self.http.post("/api/graphql", json={"query": query, "variables": variables or {}})
+        r.raise_for_status()
+        body = r.json()
+        if body.get("errors"):
+            raise SuwayomiError(body["errors"][0].get("message", "GraphQL error"))
+        return body["data"]
+
+    def ensure_cbz(self) -> None:
+        self.gql("mutation { setSettings(input: {settings: {downloadAsCbz: true}}) { clientMutationId } }")
+
+    # Extensions and sources -------------------------------------------------
+    def stores(self) -> list[dict]:
+        return self.gql("{ extensionStores { nodes { indexUrl name } } }")["extensionStores"]["nodes"]
+
+    def add_store(self, index_url: str) -> None:
+        self.gql("mutation ($u: String!) { addExtensionStore(input: {indexUrl: $u}) { clientMutationId } }", {"u": index_url})
+
+    def remove_store(self, index_url: str) -> None:
+        self.gql("mutation ($u: String!) { removeExtensionStore(input: {indexUrl: $u}) { clientMutationId } }", {"u": index_url})
+
+    def extensions(self) -> list[dict]:
+        """Refresh from the configured extension stores and list everything."""
+        q = "mutation { fetchExtensions(input: {}) { extensions { pkgName name lang versionName isInstalled hasUpdate isObsolete } } }"
+        return self.gql(q)["fetchExtensions"]["extensions"]
+
+    def update_extension(self, pkg_name: str, action: str) -> None:
+        if action not in ("install", "uninstall", "update"):
+            raise ValueError(action)
+        q = "mutation ($id: String!) { updateExtension(input: {id: $id, patch: {%s: true}}) { clientMutationId } }" % action
+        self.gql(q, {"id": pkg_name})
+
+    def sources(self) -> list[dict]:
+        return self.gql("{ sources { nodes { id name lang displayName } } }")["sources"]["nodes"]
+
+    # Manga and chapters -----------------------------------------------------
+    def search(self, source_id: str, query: str) -> list[dict]:
+        q = ("mutation ($s: LongString!, $q: String) { fetchSourceManga(input: {source: $s, type: SEARCH, query: $q, page: 1})"
+             " { mangas { id title thumbnailUrl } } }")
+        return self.gql(q, {"s": str(source_id), "q": query})["fetchSourceManga"]["mangas"]
+
+    def fetch_chapters(self, manga_id: int) -> list[dict]:
+        """Ask the source for the current chapter list."""
+        q = ("mutation ($id: Int!) { fetchChapters(input: {mangaId: $id})"
+             " { chapters { id name chapterNumber isDownloaded sourceOrder scanlator } } }")
+        return self.gql(q, {"id": manga_id})["fetchChapters"]["chapters"]
+
+    def chapter(self, chapter_id: int) -> dict:
+        return self.gql("query ($id: Int!) { chapter(id: $id) { id name isDownloaded } }", {"id": chapter_id})["chapter"]
+
+    def enqueue(self, chapter_ids: list[int]) -> None:
+        q = "mutation ($ids: [Int!]!) { enqueueChapterDownloads(input: {ids: $ids}) { downloadStatus { state } } }"
+        state = self.gql(q, {"ids": chapter_ids})["enqueueChapterDownloads"]["downloadStatus"]["state"]
+        if state == "STOPPED":
+            # Enqueueing normally starts the downloader. The call can block, so do not wait on it.
+            try:
+                self.http.post("/api/graphql", timeout=10,
+                               json={"query": "mutation { startDownloader(input: {}) { clientMutationId } }"})
+            except httpx.TimeoutException:
+                pass
+
+    def queue(self) -> dict[int, dict]:
+        """Download queue keyed by chapter id: {'state', 'progress', 'tries'}."""
+        q = "{ downloadStatus { queue { state progress tries chapter { id } } } }"
+        return {d["chapter"]["id"]: d for d in self.gql(q)["downloadStatus"]["queue"]}
+
+    def save_cbz(self, chapter_id: int, dest: Path) -> None:
+        """Write a downloaded chapter to dest as CBZ."""
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_suffix(dest.suffix + ".part")
+        with self.http.stream("GET", f"/api/v1/chapter/{chapter_id}/download") as r:
+            if r.status_code != 200:
+                raise SuwayomiError(f"chapter download returned {r.status_code}")
+            with tmp.open("wb") as fh:
+                for chunk in r.iter_bytes():
+                    fh.write(chunk)
+        tmp.replace(dest)
+
+
+def from_settings(settings: dict[str, str]) -> Suwayomi | None:
+    return Suwayomi(settings["suwayomi_url"]) if settings.get("suwayomi_url") else None
+
+
+def candidates(sw: Suwayomi, series: Series) -> list[Candidate]:
+    """One candidate per library issue that the linked source has a chapter for."""
+    if not series.suwayomi_manga_id:
+        return []
+    by_sort = {i.sort: i for i in series.issues if i.sort is not None}
+    out, seen = [], set()
+    for ch in sorted(sw.fetch_chapters(series.suwayomi_manga_id), key=lambda c: c["sourceOrder"]):
+        issue = by_sort.get(float(ch["chapterNumber"]))
+        if issue and issue.id not in seen:  # first scanlation wins when a chapter has several
+            seen.add(issue.id)
+            out.append(Candidate("suwayomi", str(ch["id"]), "issue", frozenset([issue.id]),
+                                 title=ch["name"], issue_id=issue.id))
+    return out
+
+
+def grab(db: Session, sw: Suwayomi, series: Series, cands: list[Candidate]) -> None:
+    if not cands:
+        return
+    sw.enqueue([int(c.ref) for c in cands])
+    for c in cands:
+        db.add(Grab(source="suwayomi", ref=c.ref, series_id=series.id, issue_id=c.issue_id,
+                    format="issue", title=f"{series.title} - {c.title}"))
+    log(db, "grab", f"Queued {len(cands)} chapter(s) of '{series.title}' in Suwayomi")
+
+
+def poll(db: Session, sw: Suwayomi, on_complete) -> None:
+    pending = db.query(Grab).filter_by(source="suwayomi", status="pending").all()
+    if not pending:
+        return
+    queue = sw.queue()
+    for g in pending:
+        chapter_id = int(g.ref)
+        entry = queue.get(chapter_id)
+        if entry:
+            g.progress = float(entry.get("progress", 0))
+            if entry["state"] == "ERROR" and entry.get("tries", 0) >= 3:
+                g.status, g.error = "failed", "Suwayomi could not download the chapter"
+            continue
+        if sw.chapter(chapter_id)["isDownloaded"]:
+            try:
+                on_complete(g, sw)
+            except Exception as exc:
+                g.status, g.error = "failed", str(exc)
+                log(db, "error", f"Import failed for '{g.title}': {exc}")
+        else:
+            g.status, g.error = "failed", "Chapter left the Suwayomi queue without finishing"
+    db.commit()

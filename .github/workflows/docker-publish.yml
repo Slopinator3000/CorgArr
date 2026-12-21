@@ -1,0 +1,57 @@
+name: Publish Docker image
+
+on:
+  push:
+    branches:
+      - main
+    # A version tag (v0.1.0) publishes the image under that version (0.1.0)
+    tags:
+      - "v*"
+  # Weekly rebuild, so the image picks up the newest Suwayomi stable release and the base
+  # image's security updates even when nothing is pushed
+  schedule:
+    - cron: "0 4 * * 1"
+  # A "Run workflow" button in the Actions tab
+  workflow_dispatch:
+
+jobs:
+  push_to_registry:
+    name: Push Docker image to GitHub Packages
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+      contents: read
+    steps:
+      # Actions are pinned to exact commits (the release they are is noted), so a moved tag
+      # can't change what runs with the package-publishing token
+      - name: Check out the repo
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      # ghcr.io/<owner>/<repository>, in lowercase as the registry needs: latest from main,
+      # the version from a version tag
+      - name: Image tags
+        id: image
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            echo "tags=$image:${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tags=$image:latest" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5.4.0
+        with:
+          context: .
+          file: docker/Dockerfile
+          push: true
+          pull: true # The newest suwayomi-server:stable and node base images
+          no-cache: ${{ github.event_name == 'schedule' }} # Weekly: fresh apt packages too
+          tags: ${{ steps.image.outputs.tags }}

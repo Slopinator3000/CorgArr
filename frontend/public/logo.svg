@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>CorgArr</title>
+  <!-- A cube with a corgi's lit ears, eyes and nose -->
+  <defs>
+    <filter id="glow" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="1.4"/></filter>
+    <g id="corgi">
+      <polygon points="11,25.5 13.5,5 23.5,18.3"/>
+      <polygon points="53,25.5 50.5,5 40.5,18.3"/>
+      <polygon points="16.5,35.4 21.5,38.3 21.5,44.3 16.5,41.4"/>
+      <polygon points="47.5,35.4 42.5,38.3 42.5,44.3 47.5,41.4"/>
+      <polygon points="27.5,47.4 32,50 36.5,47.4 36.5,51 32,55.6 27.5,51"/>
+    </g>
+  </defs>
+  <polygon points="32,13 54.5,26 32,39 9.5,26" fill="#5f6a72"/>
+  <polygon points="9.5,26 32,39 32,62 9.5,49" fill="#3d464d"/>
+  <polygon points="32,39 54.5,26 54.5,49 32,62" fill="#2a3137"/>
+  <use href="#corgi" fill="#37e4aa" opacity="0.4" filter="url(#glow)"/>
+  <use href="#corgi" fill="#37e4aa"/>
+</svg>

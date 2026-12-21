@@ -1,0 +1,196 @@
+from datetime import datetime, timezone
+
+from sqlalchemy import JSON, Boolean, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+from .db import Base
+
+# Formats a file or release can have. "issue" is the base unit: a comic issue or a manga chapter.
+FORMATS = ["issue", "tpb", "volume", "hardcover", "omnibus"]
+DEFAULT_RANKING = ["issue", "tpb", "volume", "hardcover", "omnibus"]
+
+
+def now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def sort_key(number: str) -> float | None:
+    try:
+        return float(number)
+    except (TypeError, ValueError):
+        return None
+
+
+class User(Base):
+    __tablename__ = "users"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    username: Mapped[str] = mapped_column(String(64), unique=True)
+    pw_hash: Mapped[str] = mapped_column(String(256))
+    role: Mapped[str] = mapped_column(String(16), default="user")  # admin | user
+
+
+class Setting(Base):
+    __tablename__ = "settings"
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    value: Mapped[str] = mapped_column(Text, default="")
+
+
+class FormatProfile(Base):
+    __tablename__ = "format_profiles"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(64), unique=True)
+    ranking: Mapped[list] = mapped_column(JSON, default=lambda: list(DEFAULT_RANKING))  # worst to best
+    cutoff: Mapped[str] = mapped_column(String(16), default="omnibus")  # stop upgrading at this format
+    upgrade: Mapped[bool] = mapped_column(Boolean, default=True)
+
+    def rank(self, fmt: str) -> int:
+        return self.ranking.index(fmt) if fmt in self.ranking else -1
+
+
+class Series(Base):
+    __tablename__ = "series"
+    __table_args__ = (UniqueConstraint("provider", "provider_id"),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    kind: Mapped[str] = mapped_column(String(8))  # comic | manga
+    title: Mapped[str] = mapped_column(String(256))
+    year: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    publisher: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    cover_url: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    provider: Mapped[str] = mapped_column(String(16))
+    provider_id: Mapped[str] = mapped_column(String(64))
+    monitored: Mapped[bool] = mapped_column(Boolean, default=False)
+    profile_id: Mapped[int | None] = mapped_column(ForeignKey("format_profiles.id"), nullable=True)
+    suwayomi_manga_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
+    profile: Mapped[FormatProfile | None] = relationship()
+    issues: Mapped[list["Issue"]] = relationship(back_populates="series", cascade="all, delete-orphan")
+    editions: Mapped[list["Edition"]] = relationship(back_populates="series", cascade="all, delete-orphan")
+
+
+class Issue(Base):
+    __tablename__ = "issues"
+    __table_args__ = (UniqueConstraint("series_id", "number"),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    series_id: Mapped[int] = mapped_column(ForeignKey("series.id"), index=True)
+    number: Mapped[str] = mapped_column(String(32))
+    sort: Mapped[float | None] = mapped_column(Float, nullable=True)
+    title: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    release_date: Mapped[str | None] = mapped_column(String(10), nullable=True)
+    monitored: Mapped[bool] = mapped_column(Boolean, default=False)
+
+    series: Mapped[Series] = relationship(back_populates="issues")
+
+
+class Edition(Base):
+    """A collected release: manga volume, trade paperback, hardcover or omnibus."""
+
+    __tablename__ = "editions"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    series_id: Mapped[int] = mapped_column(ForeignKey("series.id"), index=True)
+    format: Mapped[str] = mapped_column(String(16))
+    title: Mapped[str] = mapped_column(String(256))
+    number: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    provider_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+
+    series: Mapped[Series] = relationship(back_populates="editions")
+    issue_links: Mapped[list["EditionIssue"]] = relationship(cascade="all, delete-orphan")
+
+    @property
+    def issue_ids(self) -> list[int]:
+        return [link.issue_id for link in self.issue_links]
+
+
+class EditionIssue(Base):
+    __tablename__ = "edition_issues"
+    edition_id: Mapped[int] = mapped_column(ForeignKey("editions.id"), primary_key=True)
+    issue_id: Mapped[int] = mapped_column(ForeignKey("issues.id"), primary_key=True)
+
+
+class LibraryFile(Base):
+    __tablename__ = "library_files"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    path: Mapped[str] = mapped_column(String(1024), unique=True)
+    issue_id: Mapped[int | None] = mapped_column(ForeignKey("issues.id"), nullable=True, index=True)
+    edition_id: Mapped[int | None] = mapped_column(ForeignKey("editions.id"), nullable=True, index=True)
+    format: Mapped[str] = mapped_column(String(16))
+    source: Mapped[str] = mapped_column(String(16))  # pack | suwayomi | scan
+    size: Mapped[int] = mapped_column(Integer, default=0)
+    recycled: Mapped[bool] = mapped_column(Boolean, default=False)
+    added: Mapped[datetime] = mapped_column(DateTime, default=now)
+
+
+class Request(Base):
+    __tablename__ = "requests"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    series_id: Mapped[int] = mapped_column(ForeignKey("series.id"))
+    issue_id: Mapped[int | None] = mapped_column(ForeignKey("issues.id"), nullable=True)
+    edition_id: Mapped[int | None] = mapped_column(ForeignKey("editions.id"), nullable=True)
+    status: Mapped[str] = mapped_column(String(16), default="pending")  # pending|approved|denied|available
+    created: Mapped[datetime] = mapped_column(DateTime, default=now)
+
+    user: Mapped[User] = relationship()
+    series: Mapped[Series] = relationship()
+
+
+class Torrent(Base):
+    __tablename__ = "torrents"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    infohash: Mapped[str] = mapped_column(String(64), unique=True)
+    name: Mapped[str] = mapped_column(String(512), default="")
+    state: Mapped[str] = mapped_column(String(16), default="loading")  # loading | indexed | error
+    save_path: Mapped[str | None] = mapped_column(String(1024), nullable=True)
+    added: Mapped[datetime] = mapped_column(DateTime, default=now)
+
+    files: Mapped[list["TorrentFile"]] = relationship(back_populates="torrent", cascade="all, delete-orphan")
+
+
+class TorrentFile(Base):
+    __tablename__ = "torrent_files"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    torrent_id: Mapped[int] = mapped_column(ForeignKey("torrents.id"), index=True)
+    index: Mapped[int] = mapped_column(Integer)  # file index inside the torrent, as qBittorrent numbers it
+    path: Mapped[str] = mapped_column(String(1024))
+    size: Mapped[int] = mapped_column(Integer, default=0)
+    parsed_series: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    parsed_number: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    parsed_year: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    parsed_format: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    issue_id: Mapped[int | None] = mapped_column(ForeignKey("issues.id"), nullable=True, index=True)
+    edition_id: Mapped[int | None] = mapped_column(ForeignKey("editions.id"), nullable=True, index=True)
+    manual: Mapped[bool] = mapped_column(Boolean, default=False)  # match set by hand, never re-matched
+    status: Mapped[str] = mapped_column(String(16), default="indexed")  # indexed | selected | imported
+    progress: Mapped[float] = mapped_column(Float, default=0.0)
+
+    torrent: Mapped[Torrent] = relationship(back_populates="files")
+
+
+class Grab(Base):
+    """One download in flight or finished, from any source."""
+
+    __tablename__ = "grabs"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    source: Mapped[str] = mapped_column(String(16))  # pack | suwayomi
+    ref: Mapped[str] = mapped_column(String(64))  # torrent_file id | suwayomi chapter id
+    series_id: Mapped[int] = mapped_column(ForeignKey("series.id"), index=True)
+    issue_id: Mapped[int | None] = mapped_column(ForeignKey("issues.id"), nullable=True)
+    edition_id: Mapped[int | None] = mapped_column(ForeignKey("editions.id"), nullable=True)
+    format: Mapped[str] = mapped_column(String(16))
+    title: Mapped[str] = mapped_column(String(512), default="")
+    status: Mapped[str] = mapped_column(String(16), default="pending")  # pending | done | failed
+    progress: Mapped[float] = mapped_column(Float, default=0.0)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created: Mapped[datetime] = mapped_column(DateTime, default=now)
+
+
+class History(Base):
+    __tablename__ = "history"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    at: Mapped[datetime] = mapped_column(DateTime, default=now)
+    event: Mapped[str] = mapped_column(String(32))
+    message: Mapped[str] = mapped_column(Text)
+
+
+def log(db, event: str, message: str) -> None:
+    db.add(History(event=event, message=message))

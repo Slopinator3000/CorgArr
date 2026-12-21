@@ -1,0 +1,47 @@
+import pytest
+
+from corgarr.parsing.filename import normalize, parse
+
+CASES = [
+    # path, series, number, format, year
+    ("Batman 001 (2016) (Digital) (Zone-Empire).cbr", "Batman", "1", "issue", 2016),
+    ("Batman v3 045 (2018) (Webrip) (The Last Kryptonian-DCP).cbz", "Batman", "45", "issue", 2018),
+    ("Saga #12 (2013).cbz", "Saga", "12", "issue", 2013),
+    ("Saga 054 (2018) (digital) (Son of Ultron-Empire).cbr", "Saga", "54", "issue", 2018),
+    ("Spider-Man 2099 001 (1992).cbz", "Spider-Man 2099", "1", "issue", 1992),
+    ("100 Bullets 050 (2004).cbr", "100 Bullets", "50", "issue", 2004),
+    ("Y - The Last Man 001 (2002).cbz", "Y - The Last Man", "1", "issue", 2002),
+    ("The Walking Dead 193 (2019) (Digital).cbz", "The Walking Dead", "193", "issue", 2019),
+    ("Invincible 012.5 (2004).cbz", "Invincible", "12.5", "issue", 2004),
+    ("Crossed 03 (of 09) (2009).cbz", "Crossed", "3", "issue", 2009),
+    ("Batman/Batman 404 (1987).cbr", "Batman", "404", "issue", 1987),
+    ("One Piece v001 (2003) (Digital) (AnHeroGold-Empire).cbz", "One Piece", "1", "volume", 2003),
+    ("One Piece c1050.cbz", "One Piece", "1050", "issue", None),
+    ("Chainsaw Man - Chapter 12.cbz", "Chainsaw Man", "12", "issue", None),
+    ("Berserk Vol. 14 (Digital).cbz", "Berserk", "14", "volume", None),
+    ("Vinland Saga v03 c015.cbz", "Vinland Saga", "15", "issue", None),
+    ("Saga v01 (2012) (Digital TPB).cbz", "Saga", "1", "tpb", 2012),
+    ("Saga TPB 03 (2014).cbz", "Saga", "3", "tpb", 2014),
+    ("Invincible Compendium 2 (2013).cbr", "Invincible", "2", "omnibus", 2013),
+    ("Absolute Sandman v2 (2007).cbz", "Sandman", "2", "omnibus", 2007),
+    ("Batman - The Long Halloween (TPB) (2011).cbz", "Batman - The Long Halloween", None, "tpb", 2011),
+    ("Hellboy Omnibus v01 (2018) (digital).cbz", "Hellboy", "1", "omnibus", 2018),
+    ("Planetary HC Vol 2 (2010).cbr", "Planetary", "2", "hardcover", 2010),
+]
+
+
+@pytest.mark.parametrize("path,series,number,fmt,year", CASES)
+def test_parse(path, series, number, fmt, year):
+    p = parse(path)
+    assert p is not None
+    assert (p.series, p.number, p.format, p.year) == (series, number, fmt, year)
+
+
+@pytest.mark.parametrize("path", ["readme.txt", "cover.jpg", "Batman/Thumbs.db"])
+def test_ignores_other_files(path):
+    assert parse(path) is None
+
+
+def test_normalize():
+    assert normalize("The Walking Dead") == normalize("walking dead")
+    assert normalize("Spider-Man: Blue") == normalize("Spider Man Blue")

@@ -1,0 +1,83 @@
+import pytest
+from fastapi.testclient import TestClient
+
+from corgarr.jobs import tasks
+from corgarr.main import app
+from corgarr.metadata import base as metadata
+from corgarr.metadata.base import EditionData, IssueData, Provider, SeriesData, SeriesResult
+
+
+class FakeProvider(Provider):
+    name, kind = "fake", "comic"
+
+    def search(self, query):
+        return [SeriesResult("fake", "7", "comic", "Saga", 2012)]
+
+    def fetch(self, provider_id):
+        return SeriesData("fake", provider_id, "comic", "Saga", 2012,
+                          issues=[IssueData(str(n)) for n in range(1, 7)],
+                          editions=[EditionData("tpb", "Saga Vol. 1", "1", ["1", "2", "3"])])
+
+
+@pytest.fixture()
+def client(db, monkeypatch):
+    monkeypatch.setattr(metadata, "providers", lambda settings: {"fake": FakeProvider()})
+    monkeypatch.setattr(tasks, "library_changed", lambda: None)
+    return TestClient(app)
+
+
+def _admin(client):
+    assert client.get("/api/auth/status").json() == {"needs_setup": True}
+    assert client.post("/api/auth/setup", json={"username": "admin", "password": "password1"}).status_code == 200
+
+
+def test_auth_is_required(client):
+    assert client.get("/api/series").status_code == 401
+    _admin(client)
+    assert client.post("/api/auth/setup", json={"username": "x", "password": "password1"}).status_code == 409
+    assert client.get("/api/auth/me").json()["role"] == "admin"
+    client.cookies.clear()
+    assert client.post("/api/auth/login", json={"username": "admin", "password": "wrong"}).status_code == 401
+    assert client.post("/api/auth/login", json={"username": "admin", "password": "password1"}).status_code == 200
+
+
+def test_series_editions_and_settings(client):
+    _admin(client)
+    found = client.get("/api/search", params={"q": "saga", "kind": "comic"}).json()
+    assert found["results"][0]["title"] == "Saga" and found["results"][0]["series_id"] is None
+    detail = client.post("/api/series", json={"provider": "fake", "provider_id": "7"}).json()
+    assert len(detail["issues"]) == 6 and all(i["monitored"] for i in detail["issues"])
+    assert len(detail["editions"][0]["issue_ids"]) == 3
+
+    made = client.post(f"/api/series/{detail['id']}/editions", json={
+        "format": "omnibus", "title": "Saga Compendium", "number": "1", "first_issue": 1, "last_issue": 6}).json()
+    omnibus = next(e for e in made["editions"] if e["format"] == "omnibus")
+    assert len(omnibus["issue_ids"]) == 6
+
+    saved = client.put("/api/settings", json={"qbit_url": "http://qbit:8080", "qbit_password": "hunter22"}).json()
+    assert saved["qbit_url"] == "http://qbit:8080" and saved["qbit_password"] == "********"
+    # Sending the mask back must not overwrite the stored secret.
+    client.put("/api/settings", json={"qbit_password": "********"})
+    from corgarr.config import get_settings
+    from corgarr.db import SessionLocal
+    with SessionLocal() as s:
+        assert get_settings(s)["qbit_password"] == "hunter22"
+
+
+def test_request_flow(client):
+    _admin(client)
+    client.post("/api/users", json={"username": "reader", "password": "password2"})
+    client.cookies.clear()
+    client.post("/api/auth/login", json={"username": "reader", "password": "password2"})
+    assert client.post("/api/series", json={"provider": "fake", "provider_id": "7"}).status_code == 403
+    req = client.post("/api/requests", json={"provider": "fake", "provider_id": "7"}).json()
+    assert req["status"] == "pending"
+    detail = client.get(f"/api/series/{req['series_id']}").json()
+    assert not any(i["monitored"] for i in detail["issues"])
+    assert client.post(f"/api/requests/{req['id']}/approve").status_code == 403
+
+    client.cookies.clear()
+    client.post("/api/auth/login", json={"username": "admin", "password": "password1"})
+    assert client.post(f"/api/requests/{req['id']}/approve").json()["status"] == "approved"
+    detail = client.get(f"/api/series/{req['series_id']}").json()
+    assert all(i["monitored"] for i in detail["issues"])

@@ -1,0 +1,53 @@
+"""AniList provider for manga. Chapter counts for ongoing series come from MangaUpdates."""
+import re
+
+import httpx
+
+from .base import USER_AGENT, EditionData, IssueData, Provider, SeriesData, SeriesResult
+from .mangaupdates import latest_chapter
+
+URL = "https://graphql.anilist.co"
+FIELDS = "id title { romaji english } startDate { year } chapters volumes coverImage { large } description(asHtml: false)"
+SEARCH = f"query ($q: String) {{ Page(perPage: 20) {{ media(search: $q, type: MANGA) {{ {FIELDS} }} }} }}"
+ONE = f"query ($id: Int) {{ Media(id: $id, type: MANGA) {{ {FIELDS} }} }}"
+
+
+class AniList(Provider):
+    name, kind = "anilist", "manga"
+
+    def __init__(self):
+        self.http = httpx.Client(timeout=30, headers={"User-Agent": USER_AGENT})
+
+    def _gql(self, query: str, variables: dict) -> dict:
+        r = self.http.post(URL, json={"query": query, "variables": variables})
+        r.raise_for_status()
+        return r.json()["data"]
+
+    @staticmethod
+    def _result(m: dict) -> dict:
+        description = re.sub(r"<[^>]+>", "", m.get("description") or "").strip() or None
+        return dict(
+            provider="anilist", provider_id=str(m["id"]), kind="manga",
+            title=m["title"].get("english") or m["title"].get("romaji") or "",
+            year=(m.get("startDate") or {}).get("year"),
+            cover_url=(m.get("coverImage") or {}).get("large"),
+            description=description, issue_count=m.get("chapters"),
+        )
+
+    def search(self, query: str) -> list[SeriesResult]:
+        return [SeriesResult(**self._result(m)) for m in self._gql(SEARCH, {"q": query})["Page"]["media"]]
+
+    def fetch(self, provider_id: str) -> SeriesData:
+        m = self._gql(ONE, {"id": int(provider_id)})["Media"]
+        base = self._result(m)
+        chapters = m.get("chapters")
+        if not chapters:
+            # AniList has no chapter count until a series ends.
+            for title in (m["title"].get("english"), m["title"].get("romaji")):
+                if title and (chapters := latest_chapter(title)):
+                    break
+        issues = [IssueData(str(n)) for n in range(1, (chapters or 0) + 1)]
+        # Neither source says which chapters a volume holds; that mapping is set in the UI.
+        editions = [EditionData("volume", f"Vol. {n}", str(n)) for n in range(1, (m.get("volumes") or 0) + 1)]
+        base["issue_count"] = len(issues)
+        return SeriesData(**base, issues=issues, editions=editions)

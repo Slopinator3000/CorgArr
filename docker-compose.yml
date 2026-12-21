@@ -1,0 +1,34 @@
+services:
+  corgarr:
+    # The published image. To build from this checkout instead: docker compose up -d --build
+    image: ghcr.io/slopinator3000/corgarr:latest
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    container_name: corgarr
+    ports:
+      - "8787:8787"
+    environment:
+      TZ: Etc/UTC
+      # Optional: settings can also be entered in the UI under Settings.
+      # CORGARR_QBIT_URL: http://gluetun:8080
+      # CORGARR_QBIT_USERNAME: admin
+      # CORGARR_QBIT_PASSWORD: change-me
+      # CORGARR_QBIT_PATH_MAP: /data/torrents=>/downloads
+      # CORGARR_COMICVINE_API_KEY: your-key
+    volumes:
+      - ./data/config:/config
+      - ./data/library:/library
+      # The folder your qBittorrent container saves to, so CorgArr can import finished files.
+      # Read-only is enough when it is on a different disk than the library (files are copied).
+      # For hardlinks, mount one parent folder that holds both downloads and library instead.
+      # - /path/to/qbittorrent/downloads:/downloads
+    restart: unless-stopped
+    # To reach a qBittorrent that sits behind a VPN container on another compose project,
+    # join that project's network:
+    # networks: [vpn]
+
+# networks:
+#   vpn:
+#     external: true
+#     name: your_vpn_stack_default

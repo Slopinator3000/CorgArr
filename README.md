@@ -1,0 +1,52 @@
+# CorgArr
+
+A self-hosted library manager for comics and manga, in the spirit of Sonarr and Radarr.
+
+- **Library and requests.** Issues and chapters are the base unit. Collected editions (volume, trade paperback, hardcover, omnibus) are linked to the issues they contain. A format profile ranks the formats, so CorgArr grabs the best one available and upgrades later.
+- **Suwayomi built in.** Suwayomi-Server runs headless inside the same container (bound to `127.0.0.1`, WebUI off, no port published). Extensions are managed from CorgArr's Settings page.
+- **Torrent packs.** Load a large multi-issue torrent, and CorgArr maps every file to an issue or edition and turns on only the files the library needs. CorgArr has no torrent engine: qBittorrent does all transfers, and CorgArr drives it through its Web API.
+
+## Run
+
+A prebuilt image is published as `ghcr.io/slopinator3000/corgarr:latest` on every push to `main`, and under each version number for a `v*` tag (e.g. `:0.1.0`).
+
+```
+docker pull ghcr.io/slopinator3000/corgarr:latest
+```
+
+On a server, copy `docker-compose.yml`, adjust the volumes, and run:
+
+```
+docker compose up -d
+```
+
+To build from source instead, run `docker compose up -d --build` in a checkout.
+
+Open `http://localhost:8787` and create the admin account.
+
+Then, under **Settings**:
+
+1. **qBittorrent**: Web UI address, username, password. If qBittorrent sits behind a VPN container, use that container's name and published Web UI port, and put CorgArr on the same Docker network (see the comments in `docker-compose.yml`).
+2. **Path mapping**: mount qBittorrent's download folder into CorgArr (the `/downloads` line in `docker-compose.yml`) and tell CorgArr how the paths line up, for example `/data/torrents=>/downloads`.
+3. **Metadata**: a ComicVine API key (free) for comics. Manga uses AniList and MangaUpdates and needs no key. A Metron account is optional.
+4. **Suwayomi extensions**: add the index URL of an extension repository, then install sources. Suwayomi ships with none.
+
+## How it decides what to download
+
+Each issue has a coverage: the best format on disk that contains it. For every monitored issue below the profile's cutoff, CorgArr collects the releases it knows about (indexed pack files, chapters on a linked Suwayomi source), takes the best format first, and skips anything that would not improve an issue. When a collected edition replaces single issues, the singles move to `<library>/.recycle`; nothing is deleted.
+
+A collected edition can only be used once CorgArr knows which issues it contains. Metadata sources rarely provide that, so set the range ("Vol. 1 holds chapters 1 to 8") on the series page.
+
+## Notes
+
+- Magnet links need qBittorrent 4.5 or later (`stopCondition=MetadataReceived`), so nothing downloads before the file list is indexed. `.torrent` uploads are added stopped on any version.
+- Torrent files are hardlinked into the library when downloads and library share a filesystem, and copied otherwise. Hardlinked files are never modified, so they keep seeding.
+- The container runs as uid 1000. The `/config` and `/library` folders must be writable by that user.
+- The library layout (`comics/<Series> (<Year>)/…`, `manga/<Series> (<Year>)/…`) is readable by Komga and Kavita.
+
+## Development
+
+```
+cd backend && pip install -e ".[dev]" && pytest
+cd frontend && npm install && npm run dev      # proxies /api to localhost:8787
+```
