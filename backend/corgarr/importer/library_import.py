@@ -4,6 +4,8 @@ Unknown files are grouped by (folder, series name in the file names). Each group
 row to match against a metadata series. Importing a row moves its files into the
 standard layout and records them. Files that cannot be matched stay where they are.
 """
+import base64
+import os
 import re
 import shutil
 from collections import Counter
@@ -20,6 +22,33 @@ from . import pipeline
 
 _YEAR = re.compile(r"\b(19[3-9]\d|20\d\d)\b")
 _BRACKETS = re.compile(r"[\(\[\{][^\)\]\}]*[\)\]\}]")
+
+
+def display(text: str) -> str:
+    """Make a file name safe to show and send.
+
+    A name with bytes that are not UTF-8 (a Windows share serving Windows-1252 names)
+    arrives with those bytes as lone surrogates, which cannot be put in JSON or the
+    database. Each such byte is read as Windows-1252 here.
+    """
+    if text.isascii():
+        return text
+    return "".join(
+        bytes([ord(ch) - 0xDC00]).decode("cp1252", "replace") if 0xDC80 <= ord(ch) <= 0xDCFF else ch
+        for ch in text
+    )
+
+
+def folder_id(folder: str) -> str:
+    """A token for a folder's exact on-disk name, whatever bytes it holds."""
+    return base64.urlsafe_b64encode(os.fsencode(folder)).decode("ascii")
+
+
+def folder_from_id(token: str) -> str:
+    try:
+        return os.fsdecode(base64.b64decode(token.encode("ascii"), altchars=b"-_", validate=True))
+    except (ValueError, UnicodeError):
+        raise ValueError("Unknown folder")
 
 
 @dataclass
@@ -45,7 +74,7 @@ def _unknown_files(db: Session) -> list[Path]:
 
 
 def _folder_title(folder: str) -> str:
-    name = Path(folder).name.replace("_", " ")
+    name = display(Path(folder).name).replace("_", " ")
     return re.sub(r"\s+", " ", _BRACKETS.sub(" ", name)).strip(" -.") or name
 
 
@@ -56,7 +85,7 @@ def scan(db: Session) -> list[Row]:
     for path in _unknown_files(db):
         rel = path.relative_to(env.library_dir)
         folder = rel.parent.as_posix()
-        parsed = filename.parse(rel.as_posix())
+        parsed = filename.parse(display(rel.as_posix()))
         title = parsed.series if parsed else _folder_title(folder)
         ident = (folder, filename.normalize(title))
         if ident not in rows:
@@ -87,7 +116,7 @@ def _row_files(db: Session, folder: str, key: str) -> list[Path]:
         rel = path.relative_to(env.library_dir)
         if rel.parent.as_posix() != folder:
             continue
-        parsed = filename.parse(rel.as_posix())
+        parsed = filename.parse(display(rel.as_posix()))
         title = parsed.series if parsed else _folder_title(folder)
         if filename.normalize(title) == key:
             out.append(path)
@@ -122,7 +151,7 @@ def run(db: Session, series: Series, folder: str, key: str, dry_run: bool) -> di
     claimed: set[Path] = set()
     sources = _row_files(db, folder, key)
     for src in sources:
-        rel = src.relative_to(env.library_dir).as_posix()
+        rel = display(src.relative_to(env.library_dir).as_posix())
         parsed = filename.parse(rel)
         issue = edition = None
         if not parsed:

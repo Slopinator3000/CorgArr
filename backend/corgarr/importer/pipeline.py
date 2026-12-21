@@ -138,6 +138,10 @@ def scan_library(db: Session, settings: dict[str, str]) -> int:
     for path in env.library_dir.rglob("*"):
         if ".recycle" in path.parts or not path.is_file() or str(path) in known:
             continue
+        try:
+            str(path).encode("utf-8")
+        except UnicodeEncodeError:
+            continue  # a name that is not UTF-8 cannot be stored; the Import page renames such files
         parsed = filename.parse(path.relative_to(env.library_dir).as_posix())
         if not parsed:
             continue

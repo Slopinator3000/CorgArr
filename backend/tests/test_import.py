@@ -88,3 +88,14 @@ def test_folder_outside_library_is_refused(db, saga):
 
     with pytest.raises(ValueError):
         library_import.run(db, saga, "../elsewhere", "saga", dry_run=True)
+
+
+def test_names_that_are_not_utf8():
+    raw = "Assassin\udc92s Creed (2012-)"  # byte 0x92: a Windows-1252 apostrophe
+    assert library_import.display(raw) == "Assassin\u2019s Creed (2012-)"
+    assert library_import.display("Pok\u00e9mon") == "Pok\u00e9mon"
+    library_import.display(raw).encode("utf-8")
+    assert library_import.folder_from_id(library_import.folder_id(raw)) == raw
+    import pytest
+    with pytest.raises(ValueError):
+        library_import.folder_from_id("%%%")

@@ -5,7 +5,7 @@ import { api, type SearchResult } from "../api";
 import { Badge, Button, Empty, ErrorNote, post, useAction } from "../ui";
 
 type Row = {
-  folder: string; key: string; title: string; kind: "comic" | "manga"; year: number | null;
+  folder_id: string; folder: string; key: string; title: string; kind: "comic" | "manga"; year: number | null;
   file_count: number; sample: string[]; series_id: number | null; series: string | null;
 };
 type Result = {
@@ -59,7 +59,7 @@ function ImportRow({ row, monitor, search, onSettled }: { row: Row; monitor: boo
   }, [found.isFetching, asked]);
 
   const body = (dry_run: boolean) => ({
-    folder: row.folder, key: row.key, monitor, dry_run,
+    folder_id: row.folder_id, key: row.key, monitor, dry_run,
     ...(choice[0] === "s" && !choice.includes("|")
       ? { series_id: Number(choice.slice(1)) }
       : { provider: choice.split("|")[0], provider_id: choice.split("|")[1] }),
@@ -138,7 +138,7 @@ export default function Import() {
       {rows.data?.length === 0 && <div className="mt-4"><Empty>Every comic file in the library folder is already managed.</Empty></div>}
       <div className="mt-4 divide-y divide-line rounded border border-line empty:hidden">
         {rows.data?.map((row, index) => (
-          <ImportRow key={`${row.folder}|${row.key}`} row={row} monitor={monitor} search={index < allowed}
+          <ImportRow key={`${row.folder_id}|${row.key}`} row={row} monitor={monitor} search={index < allowed}
             onSettled={() => setAllowed((n) => (n > 0 && index === n - 1 ? n + 1 : n))} />
         ))}
       </div>

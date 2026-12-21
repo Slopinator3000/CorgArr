@@ -637,8 +637,9 @@ def import_folders(db: Session = Depends(get_db), _: User = admin_dep):
     """Files in the library folder that CorgArr does not manage yet, grouped for matching."""
     titles = {s.id: s.title for s in db.query(Series)}
     return [{
-        "folder": r.folder, "key": r.key, "title": r.title, "kind": r.kind, "year": r.year,
-        "file_count": len(r.files), "sample": r.files[:3],
+        "folder_id": library_import.folder_id(r.folder), "folder": library_import.display(r.folder),
+        "key": r.key, "title": r.title, "kind": r.kind, "year": r.year,
+        "file_count": len(r.files), "sample": [library_import.display(f) for f in r.files[:3]],
         "series_id": r.series_id, "series": titles.get(r.series_id),
     } for r in library_import.scan(db)]
 
@@ -661,7 +662,7 @@ def import_suggest(title: str, kind: str = "comic", year: int | None = None,
 
 
 class ImportBody(BaseModel):
-    folder: str
+    folder_id: str
     key: str
     series_id: int | None = None
     provider: str | None = None
@@ -680,7 +681,8 @@ def import_row(body: ImportBody, db: Session = Depends(get_db), _: User = admin_
     else:
         raise HTTPException(422, "Give series_id, or provider and provider_id")
     try:
-        result = library_import.run(db, series, body.folder, body.key, body.dry_run)
+        folder = library_import.folder_from_id(body.folder_id)
+        result = library_import.run(db, series, folder, body.key, body.dry_run)
     except ValueError as exc:
         raise HTTPException(422, str(exc))
     if not body.dry_run:
