@@ -31,41 +31,109 @@ def is_zip(path: Path) -> bool:
         return False
 
 
-def _tools() -> list[list[str]]:
-    """Extraction commands to try in order; '{src}' and '{out}' are filled in."""
+def _tools() -> list[tuple[str, list[str]]]:
+    """(name, command) pairs to try in order; '{src}' and '{out}' are filled in."""
     found = []
     bsdtar = shutil.which("bsdtar")
     if bsdtar:  # libarchive: zip, 7z, tar, rar, rar5
-        found.append([bsdtar, "-xf", "{src}", "-C", "{out}"])
+        found.append(("bsdtar", [bsdtar, "-xf", "{src}", "-C", "{out}"]))
+    unrar = shutil.which("unrar")
+    if unrar:  # the reference RAR extractor; it refuses anything that is not RAR
+        found.append(("unrar", [unrar, "x", "-o+", "-y", "-p-", "{src}", "{out}/"]))
     unar = shutil.which("unar")
-    if unar:  # The Unarchiver: wider RAR support
-        found.append([unar, "-quiet", "-force-overwrite", "-no-directory", "-output-directory", "{out}", "{src}"])
+    if unar:  # The Unarchiver
+        found.append(("unar", [unar, "-force-overwrite", "-no-directory", "-output-directory", "{out}", "{src}"]))
     if not found and os.name == "nt":  # development on Windows: its own tar.exe is bsdtar
         system_tar = Path(os.environ.get("SystemRoot", "C:/Windows")) / "System32" / "tar.exe"
         if system_tar.is_file():
-            found.append([str(system_tar), "-xf", "{src}", "-C", "{out}"])
+            found.append(("tar", [str(system_tar), "-xf", "{src}", "-C", "{out}"]))
     return found
 
 
-def _extract(src: Path, out: Path) -> None:
+def _reason(output: bytes) -> str:
+    """The most telling line of a tool's output: the first that names a problem."""
+    lines = [line.strip() for line in output.decode("utf-8", "replace").splitlines() if line.strip()]
+    for line in lines:
+        low = line.lower()
+        if any(word in low for word in ("error", "fail", "corrupt", "cannot", "can't", "unsupported", "damaged")) \
+                and "delayed from previous" not in low:
+            return line[:160]
+    return lines[-1][:160] if lines else "failed"
+
+
+def _extract(src: Path, work: Path) -> tuple[Path, list[str]]:
+    """Extract src with the first tool that manages it.
+
+    Returns (folder, errors). An empty error list means a clean extraction. Otherwise the
+    folder is the fullest attempt and the caller must check every page before trusting it.
+    """
     tools = _tools()
     if not tools:
-        raise ConvertError("No extraction tool is installed (bsdtar or unar)")
-    errors = []
-    for command in tools:
-        for leftover in out.iterdir():
-            shutil.rmtree(leftover) if leftover.is_dir() else leftover.unlink()
+        raise ConvertError("No extraction tool is installed (bsdtar, unrar or unar)")
+    errors, best, most = [], None, -1
+    for name, command in tools:
+        out = work / name
+        out.mkdir()
         args = [a.format(src=str(src), out=str(out)) for a in command]
         try:
             done = subprocess.run(args, capture_output=True, timeout=1800)
         except subprocess.TimeoutExpired:
-            errors.append(f"{Path(command[0]).name}: timed out")
+            errors.append(f"{name}: timed out")
             continue
         if done.returncode == 0:
-            return
-        message = done.stderr.decode("utf-8", "replace").strip().splitlines()
-        errors.append(f"{Path(command[0]).name}: {message[-1] if message else 'failed'}")
-    raise ConvertError("Could not extract: " + "; ".join(errors)[:300])
+            return out, []
+        said = _reason(done.stderr + b"\n" + done.stdout)
+        errors.append(f"{name}: {said}")
+        count = sum(1 for p in out.rglob("*") if p.is_file())
+        if count > most:
+            best, most = out, count
+    if best is None or most <= 0:
+        raise ConvertError("Could not extract: " + "; ".join(errors)[:400])
+    return best, errors
+
+
+def _listing(src: Path) -> list[str] | None:
+    """Names of the files inside the archive, or None when it cannot be listed."""
+    for name, command in _tools():
+        if name not in ("bsdtar", "tar"):
+            continue
+        done = subprocess.run([command[0], "-tf", str(src)], capture_output=True, timeout=600)
+        names = [n.strip().replace("\\", "/").removeprefix("./") for n in done.stdout.decode("utf-8", "replace").splitlines()]
+        names = [n for n in names if n and not n.endswith("/")]
+        if names:
+            return names
+    return None
+
+
+def _decodes(path: Path) -> bool:
+    """True when the image reads to its last pixel. Formats Pillow does not know count as fine."""
+    from PIL import Image, UnidentifiedImageError
+
+    try:
+        with Image.open(path) as image:
+            image.load()
+        return True
+    except UnidentifiedImageError:
+        return path.suffix.lower() in {".avif", ".jxl"}
+    except Exception:
+        return False
+
+
+def _confirm_pages(src: Path, root: Path, errors: list[str]) -> None:
+    """After an extraction that reported errors: accept it only if every page is sound.
+
+    A failure on a stray text file or advert does not matter; a damaged page does.
+    """
+    why = "; ".join(errors)[:300]
+    listed = _listing(src)
+    if listed is None:
+        raise ConvertError(f"Could not extract: {why}")
+    for name in listed:
+        if Path(name).suffix.lower() not in IMAGES or "__MACOSX" in name:
+            continue
+        page = root / name
+        if not page.is_file():
+            raise ConvertError(f"Page {Path(name).name} could not be extracted: the archive is damaged ({why})")
 
 
 def _pages(root: Path) -> list[Path]:
@@ -75,8 +143,9 @@ def _pages(root: Path) -> list[Path]:
         if not path.is_file() or path.name.lower() in JUNK or "__MACOSX" in path.parts:
             continue
         if path.suffix.lower() in IMAGES:
-            if path.stat().st_size == 0:
-                raise ConvertError(f"Page {path.name} is empty: the archive is damaged")
+            # Extraction tools do not always notice bad data, so every page is read in full.
+            if path.stat().st_size == 0 or not _decodes(path):
+                raise ConvertError(f"Page {path.name} is damaged in the archive")
             images += 1
         keep.append(path)
     if images == 0:
@@ -96,8 +165,9 @@ def to_cbz(src: Path, dest: Path) -> int:
     part = dest.with_name(dest.name + ".part")
     try:
         with tempfile.TemporaryDirectory(prefix="corgarr-convert-") as tmp:
-            root = Path(tmp)
-            _extract(src, root)
+            root, errors = _extract(src, Path(tmp))
+            if errors:
+                _confirm_pages(src, root, errors)
             files = _pages(root)
             with zipfile.ZipFile(part, "w", zipfile.ZIP_STORED, strict_timestamps=False) as z:  # pages dated before 1980 are fine
                 for path in files:

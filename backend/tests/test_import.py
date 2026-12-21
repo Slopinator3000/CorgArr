@@ -13,6 +13,17 @@ def _touch(rel: str):
     path.write_bytes(b"x")
 
 
+def _page() -> bytes:
+    """A real, tiny JPEG: conversion reads every page in full."""
+    import io
+
+    from PIL import Image
+
+    out = io.BytesIO()
+    Image.new("RGB", (8, 12), "navy").save(out, "JPEG")
+    return out.getvalue()
+
+
 def _zip(rel: str, pages=("p1.jpg", "p2.jpg")):
     import zipfile
 
@@ -20,7 +31,7 @@ def _zip(rel: str, pages=("p1.jpg", "p2.jpg")):
     path.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(path, "w") as z:
         for name in pages:
-            z.writestr(name, b"image-bytes")
+            z.writestr(name, _page())
 
 
 def _tar(rel: str, pages=("p2.jpg", "p1.jpg", "Thumbs.db")):
@@ -31,9 +42,10 @@ def _tar(rel: str, pages=("p2.jpg", "p1.jpg", "Thumbs.db")):
     path.parent.mkdir(parents=True, exist_ok=True)
     with tarfile.open(path, "w") as t:
         for name in pages:
+            data = _page() if name.endswith(".jpg") else b"not-a-page"
             info = tarfile.TarInfo(name)
-            info.size = 11
-            t.addfile(info, io.BytesIO(b"image-bytes"))
+            info.size = len(data)
+            t.addfile(info, io.BytesIO(data))
 
 
 def _layout():
@@ -236,3 +248,47 @@ def test_as_issues_override_reads_volume_names_as_issue_numbers(db, saga):
     done = library_import.run(db, saga, row.folder, row.key, dry_run=False, as_issues=True)
     assert sorted(m["to"] for m in done["moved"]) == ["comics/Saga (2012)/Saga #002.cbz", "comics/Saga (2012)/Saga #004.cbz"]
     assert len(saga.editions) == 1  # no edition was invented
+
+
+def test_extraction_errors_are_accepted_only_when_every_page_is_sound(db, saga, monkeypatch, tmp_path):
+    import io
+    import zipfile
+
+    import pytest
+    from PIL import Image
+
+    from corgarr.importer import convert
+
+    def png() -> bytes:
+        out = io.BytesIO()
+        Image.new("RGB", (40, 60), "navy").save(out, "PNG")
+        return out.getvalue()
+
+    def fake_extract(pages: dict):
+        def run(src, work):  # a tool that wrote these files, then reported an error
+            out = work / "tool"
+            out.mkdir()
+            for name, data in pages.items():
+                (out / name).write_bytes(data)
+            return out, ["tool: checksum error in notes.nfo"]
+        return run
+
+    src = tmp_path / "book.cbr"
+    src.write_bytes(b"not really rar")
+    monkeypatch.setattr(convert, "_listing", lambda src: ["p1.png", "p2.png", "notes.nfo"])
+
+    # Only the text file failed: both pages decode, so the CBZ is made.
+    monkeypatch.setattr(convert, "_extract", fake_extract({"p1.png": png(), "p2.png": png()}))
+    assert convert.to_cbz(src, tmp_path / "ok.cbz") == 2
+    with zipfile.ZipFile(tmp_path / "ok.cbz") as z:
+        assert z.namelist() == ["p1.png", "p2.png"]
+
+    # A page that is cut short is refused, and named.
+    monkeypatch.setattr(convert, "_extract", fake_extract({"p1.png": png(), "p2.png": png()[:60]}))
+    with pytest.raises(convert.ConvertError, match="Page p2.png is damaged"):
+        convert.to_cbz(src, tmp_path / "bad.cbz")
+    # A page that never came out is refused too.
+    monkeypatch.setattr(convert, "_extract", fake_extract({"p1.png": png()}))
+    with pytest.raises(convert.ConvertError, match="Page p2.png could not be extracted"):
+        convert.to_cbz(src, tmp_path / "missing.cbz")
+    assert not (tmp_path / "bad.cbz").exists() and not list(tmp_path.glob("*.part"))

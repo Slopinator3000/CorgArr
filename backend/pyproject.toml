@@ -13,6 +13,7 @@ dependencies = [
     "apscheduler>=3.10,<4",
     "python-multipart>=0.0.9",
     "defusedxml>=0.7",
+    "pillow>=10",
 ]
 
 [project.optional-dependencies]
