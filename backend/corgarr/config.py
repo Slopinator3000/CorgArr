@@ -44,6 +44,9 @@ DEFAULTS: dict[str, str] = {
     "qbit_path_map": "",
     # Suwayomi runs headless inside this container by default.
     "suwayomi_url": "http://127.0.0.1:4567",
+    # Which kind of series each Suwayomi source serves: JSON {source id: "comic" | "manga"}.
+    # A source that is not listed is offered for both.
+    "suwayomi_source_kinds": "{}",
     # Search the indexers for packs when a monitored issue is in no loaded pack.
     "indexer_auto_search": "true",
     "auto_approve": "false",

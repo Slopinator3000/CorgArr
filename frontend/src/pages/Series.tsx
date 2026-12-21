@@ -1,61 +1,11 @@
 import { useQuery } from "@tanstack/react-query";
-import { useState, type FormEvent } from "react";
+import { useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import { api, FORMAT_LABEL, type Edition, type Profile, type SeriesDetail } from "../api";
 import { useUser } from "../main";
 import { Badge, Button, Empty, ErrorNote, post, useAction } from "../ui";
 import ReleasePicker, { searchSummary } from "./Releases";
-
-function SuwayomiLink({ series }: { series: SeriesDetail }) {
-  const keys = [["series", String(series.id)]];
-  const [source, setSource] = useState("");
-  const [text, setText] = useState(series.title);
-  const [query, setQuery] = useState<string | null>(null);
-  const sources = useQuery({ queryKey: ["sw-sources"], queryFn: () => api<{ id: string; displayName: string }[]>("/suwayomi/sources") });
-  const found = useQuery({
-    queryKey: ["sw-search", source, query],
-    queryFn: () => api<{ id: number; title: string }[]>(`/suwayomi/search?source=${source}&q=${encodeURIComponent(query!)}`),
-    enabled: !!query && !!source,
-  });
-  const link = useAction((id: number) => api(`/series/${series.id}`, { method: "PATCH", body: { suwayomi_manga_id: id } }), keys);
-  const unlink = useAction(() => api(`/series/${series.id}`, { method: "PATCH", body: { unlink_suwayomi: true } }), keys);
-
-  if (series.suwayomi_manga_id) {
-    return (
-      <p className="flex items-center gap-2 text-sm">
-        <Badge tone="good">Linked</Badge> Missing chapters download from Suwayomi (manga {series.suwayomi_manga_id}).
-        <Button onClick={() => unlink.mutate()}>Unlink</Button>
-      </p>
-    );
-  }
-  const usable = sources.data?.filter((s) => s.id !== "0") ?? [];
-  return (
-    <div>
-      <ErrorNote error={sources.error ?? found.error ?? link.error} />
-      {sources.data && usable.length === 0
-        ? <p className="text-sm text-muted">No sources installed. Install an extension under Settings first.</p>
-        : (
-          <form className="flex gap-2" onSubmit={(e: FormEvent) => { e.preventDefault(); setQuery(text); }}>
-            <select value={source} onChange={(e) => setSource(e.target.value)} aria-label="Source">
-              <option value="">Choose a source</option>
-              {usable.map((s) => <option key={s.id} value={s.id}>{s.displayName}</option>)}
-            </select>
-            <input className="flex-1" value={text} onChange={(e) => setText(e.target.value)} aria-label="Title on the source" />
-            <Button disabled={!source || !text}>Find on source</Button>
-          </form>
-        )}
-      {found.isFetching && <p className="mt-2 text-sm text-muted">Searching the source…</p>}
-      {found.data?.length === 0 && <p className="mt-2 text-sm text-muted">The source has no match for “{query}”.</p>}
-      <ul className="mt-2">
-        {found.data?.map((m) => (
-          <li key={m.id} className="flex items-center justify-between border-t border-line py-1 text-sm">
-            {m.title} <Button onClick={() => link.mutate(m.id)}>Link</Button>
-          </li>
-        ))}
-      </ul>
-    </div>
-  );
-}
+import SuwayomiTab from "./SuwayomiTab";
 
 function EditionForm({ series }: { series: SeriesDetail }) {
   const manga = series.kind === "manga";
@@ -142,9 +92,11 @@ export default function Series() {
   const refresh = useAction(() => post(`/series/${id}/refresh`), keys);
   const monitor = useAction((v: { ids: number[]; on: boolean }) => post("/issues/monitor", { issue_ids: v.ids, monitored: v.on }), keys);
   const request = useAction((body: object) => post("/requests", body), [...keys, ["requests"]]);
-  const remove = useAction(() => api(`/series/${id}`, { method: "DELETE" }).then(() => navigate("/")), [["series"]]);
+  const [removing, setRemoving] = useState<null | "keep" | "recycle" | "delete">(null);  // the open removal choice
+  const remove = useAction(() => api(`/series/${id}?files=${removing ?? "keep"}`, { method: "DELETE" }).then(() => navigate("/library")), [["series"]]);
   // Search: automatic picks the best release itself; interactive lists them all to choose from.
-  const [picking, setPicking] = useState<"series" | { id: number; number: string } | null>(null);
+  const [tab, setTab] = useState<"issues" | "torrents" | "suwayomi">("issues");
+  const [picking, setPicking] = useState<{ id: number; number: string } | null>(null);  // one issue, in the Torrents tab
   const [found, setFound] = useState<string | null>(null);
   const [searching, setSearching] = useState<number | "series" | null>(null);
   const search = useAction(
@@ -183,13 +135,8 @@ export default function Series() {
                 </select>
                 <Button disabled={searching !== null} title="Find and download the best release for every monitored issue"
                   onClick={() => search.mutate()}>{searching === "series" ? "Searching…" : "Search monitored"}</Button>
-                <Button title="List every available release and choose by hand" onClick={() => setPicking(picking === "series" ? null : "series")}>
-                  Interactive search
-                </Button>
                 <Button disabled={refresh.isPending} onClick={() => refresh.mutate()}>{refresh.isPending ? "Refreshing…" : "Refresh metadata"}</Button>
-                <Button tone="danger" onClick={() => { if (confirm(`Remove "${s.title}" from CorgArr? Files on disk stay.`)) remove.mutate(); }}>
-                  Remove
-                </Button>
+                <Button tone="danger" onClick={() => setRemoving(removing ? null : "keep")}>Remove</Button>
               </>
             ) : (
               <Button tone="primary" onClick={() => request.mutate({ series_id: s.id })}>Request whole series</Button>
@@ -197,17 +144,51 @@ export default function Series() {
           </div>
           <ErrorNote error={patch.error ?? refresh.error ?? monitor.error ?? request.error ?? remove.error ?? search.error} />
           {found && <p className="mt-2 text-sm text-muted">{found}</p>}
+          {admin && removing && (
+            <div className="mt-3 max-w-xl rounded border border-error-fill bg-error-fill/10 p-3 text-sm">
+              <p className="font-medium">Remove “{s.title}” from CorgArr?</p>
+              <p className="mt-1 text-muted">Its {s.have_count} file(s) in the library:</p>
+              {([
+                ["keep", "Keep them where they are"],
+                ["recycle", "Move them to the library’s .recycle folder"],
+                ["delete", "Delete them permanently. This cannot be undone."],
+              ] as const).map(([value, label]) => (
+                <label key={value} className="mt-1 flex items-center gap-2">
+                  <input type="radio" name="remove-files" checked={removing === value} onChange={() => setRemoving(value)} />
+                  <span className={value === "delete" ? "text-error" : ""}>{label}</span>
+                </label>
+              ))}
+              <p className="mt-2 text-xs text-muted">Downloads in qBittorrent are not touched either way.</p>
+              <div className="mt-3 flex gap-2">
+                <Button tone="danger" disabled={remove.isPending} onClick={() => remove.mutate()}>
+                  {remove.isPending ? "Removing…" : removing === "delete" ? "Remove series and delete files" : "Remove series"}
+                </Button>
+                <Button onClick={() => setRemoving(null)}>Cancel</Button>
+              </div>
+            </div>
+          )}
           {request.isSuccess && <p className="mt-2 text-sm text-success">Request sent.</p>}
         </div>
       </div>
 
-      {admin && picking && (
-        <ReleasePicker key={picking === "series" ? "series" : picking.id} seriesId={s.id}
-          issue={picking === "series" ? undefined : picking} onClose={() => setPicking(null)} />
+      {admin && (
+        <div role="tablist" className="mt-5 flex gap-1 overflow-x-auto overflow-y-hidden border-b border-line">
+          {([["issues", `${unit}s`], ["torrents", "Torrents"], ["suwayomi", s.suwayomi_manga_id ? "Suwayomi (linked)" : "Suwayomi"]] as const).map(([key, label]) => (
+            <button key={key} role="tab" aria-selected={tab === key} onClick={() => setTab(key)}
+              className={`whitespace-nowrap border-b-2 px-3 py-2 text-sm ${tab === key ? "border-brand text-brand" : "border-transparent text-muted hover:text-ink"}`}>
+              {label}
+            </button>
+          ))}
+        </div>
       )}
 
-      {admin && s.kind === "manga" && (<><h2>Suwayomi source</h2><SuwayomiLink series={s} /></>)}
+      {admin && tab === "torrents" && (
+        <ReleasePicker key={picking?.id ?? "series"} seriesId={s.id} issue={picking ?? undefined}
+          onClose={picking ? () => setPicking(null) : undefined} />
+      )}
+      {admin && tab === "suwayomi" && <div className="pt-4"><SuwayomiTab series={s} /></div>}
 
+      {(!admin || tab === "issues") && (<>
       <h2>Collected editions</h2>
       {s.editions.length === 0
         ? <Empty>No collected editions yet.{admin && " Add one below so packs with trades or volumes can be matched."}</Empty>
@@ -224,7 +205,7 @@ export default function Series() {
         ? <Empty>The metadata source lists no {unit.toLowerCase()}s for this series.</Empty>
         : (
           <table className="w-full">
-            <thead><tr><th>{unit}</th><th>Title</th><th>Released</th><th>Status</th><th>{admin ? "Monitored" : ""}</th>{admin && <th>Search</th>}</tr></thead>
+            <thead><tr><th>{unit}</th><th>Title</th><th>Released</th><th>Status</th><th>{admin ? "Monitored" : ""}</th>{admin && <th>Torrent search</th>}</tr></thead>
             <tbody>
               {s.issues.map((i) => (
                 <tr key={i.id}>
@@ -248,7 +229,7 @@ export default function Series() {
                         {searching === i.id ? "…" : "Auto"}
                       </Button>{" "}
                       <Button title={`List releases for ${unit.toLowerCase()} ${i.number} and choose by hand`} aria-label={`Interactive search for ${i.number}`}
-                        onClick={() => { setPicking({ id: i.id, number: i.number }); window.scrollTo({ top: 0, behavior: "smooth" }); }}>
+                        onClick={() => { setPicking({ id: i.id, number: i.number }); setTab("torrents"); window.scrollTo({ top: 0, behavior: "smooth" }); }}>
                         Pick
                       </Button>
                     </td>
@@ -258,6 +239,7 @@ export default function Series() {
             </tbody>
           </table>
         )}
+      </>)}
     </>
   );
 }

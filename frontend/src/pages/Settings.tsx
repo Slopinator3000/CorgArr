@@ -2,6 +2,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 import { api, FORMAT_LABEL, type Profile, type User } from "../api";
 import { Badge, Button, Empty, ErrorNote, post, useAction } from "../ui";
+import type { Source } from "./SuwayomiTab";
 
 const FIELDS: { key: string; label: string; hint?: string; secret?: boolean; toggle?: boolean; group: string }[] = [
   { group: "qBittorrent", key: "qbit_url", label: "Web UI address", hint: "For example http://gluetun:8080. CorgArr only calls the Web API; qBittorrent does all transfers." },
@@ -184,6 +185,39 @@ function Indexers() {
 
 type Extension = { pkgName: string; name: string; lang: string; versionName: string; isInstalled: boolean; hasUpdate: boolean; isObsolete: boolean };
 
+/** What each installed source is used for, so a comic is never offered a manga site and the reverse. */
+function SourceKinds() {
+  const sources = useQuery({ queryKey: ["sw-sources", "all"], queryFn: () => api<Source[]>("/suwayomi/sources"), retry: false });
+  const set = useAction(
+    (v: { id: string; kind: string }) => api(`/suwayomi/sources/${v.id}/kind`, { method: "PUT", body: { kind: v.kind } }),
+    [["sw-sources"]],
+  );
+  return (
+    <>
+      <h2>Sources: used for</h2>
+      <p className="mb-2 text-sm text-muted">
+        Each installed extension provides one or more sources. Say whether a source serves comics or manga; a series is
+        then only offered the sources of its own kind.
+      </p>
+      <ErrorNote error={sources.error ?? set.error} />
+      {sources.data?.length === 0 && <Empty>No sources yet. Install an extension above.</Empty>}
+      <ul className="max-w-2xl text-sm">
+        {sources.data?.map((s) => (
+          <li key={s.id} className="flex items-center gap-2 border-t border-line py-1.5">
+            <span className="min-w-0 flex-1 truncate">{s.displayName}</span>
+            <select value={s.kind} disabled={set.isPending} aria-label={`${s.displayName} is used for`}
+              onChange={(e) => set.mutate({ id: s.id, kind: e.target.value })}>
+              <option value="both">Comics and manga</option>
+              <option value="comic">Comics only</option>
+              <option value="manga">Manga only</option>
+            </select>
+          </li>
+        ))}
+      </ul>
+    </>
+  );
+}
+
 function Extensions() {
   const [url, setUrl] = useState("");
   const [filter, setFilter] = useState("");
@@ -319,7 +353,7 @@ export default function Settings() {
         {tab === "client" && <SettingsForm groups={["qBittorrent"]} test="qbittorrent" />}
         {tab === "indexers" && <Indexers />}
         {tab === "metadata" && <SettingsForm groups={["Metadata"]} />}
-        {tab === "suwayomi" && (<><SettingsForm groups={["Suwayomi"]} test="suwayomi" /><Extensions /></>)}
+        {tab === "suwayomi" && (<><SettingsForm groups={["Suwayomi"]} test="suwayomi" /><Extensions /><SourceKinds /></>)}
         {tab === "profiles" && <Profiles />}
         {tab === "users" && <Users />}
       </div>

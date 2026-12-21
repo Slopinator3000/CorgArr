@@ -4,7 +4,7 @@ import { api, FORMAT_LABEL } from "../api";
 import { Badge, Button, ErrorNote, bytes, post, useAction } from "../ui";
 
 type Local = {
-  source: "pack" | "suwayomi"; ref: string; title: string; from: string; format: string; size: number;
+  source: "pack"; ref: string; title: string; from: string; format: string; size: number;
   covers: string; issue_id: number | null; improves: boolean;
 };
 type Found = {
@@ -26,7 +26,7 @@ export function searchSummary(r: { grabbed: number; loaded: number; still_missin
 
 /** Interactive search: every release for a series or one issue, each with its own grab button. */
 export default function ReleasePicker({ seriesId, issue, onClose }: {
-  seriesId: number; issue?: { id: number; number: string }; onClose: () => void;
+  seriesId: number; issue?: { id: number; number: string }; onClose?: () => void;
 }) {
   const [grabbed, setGrabbed] = useState<string[]>([]);
   const key = ["releases", String(seriesId), String(issue?.id ?? "all")];
@@ -49,19 +49,19 @@ export default function ReleasePicker({ seriesId, issue, onClose }: {
   return (
     <div className="my-3 rounded border border-line bg-dark/60 p-3">
       <div className="flex items-center gap-2">
-        <h2 className="!m-0 flex-1">Interactive search{issue ? `: #${issue.number}` : ""}</h2>
+        <h2 className="!m-0 flex-1">Torrent releases{issue ? ` for #${issue.number}` : " for the whole series"}</h2>
         <Button disabled={found.isFetching} onClick={() => found.refetch()}>{found.isFetching ? "Searching…" : "Search again"}</Button>
-        <Button onClick={onClose}>Close</Button>
+        {onClose && <Button onClick={onClose}>Show whole series</Button>}
       </div>
       <ErrorNote error={found.error ?? grab.error ?? load.error} />
       {data?.errors.map((e) => <ErrorNote key={e} error={new Error(e)} />)}
-      {found.isFetching && !data && <p className="mt-2 text-sm text-muted">Searching loaded packs, Suwayomi and the indexers…</p>}
+      {found.isFetching && !data && <p className="mt-2 text-sm text-muted">Searching loaded packs and the indexers…</p>}
 
       {data && (
         <>
           <h2>Ready to grab</h2>
           {data.local.length === 0
-            ? <p className="text-sm text-muted">No loaded pack or linked Suwayomi source has this{issue ? " issue" : " series"}.</p>
+            ? <p className="text-sm text-muted">No loaded pack has this{issue ? " issue" : " series"}. Load one from the indexer results below, or on the Packs page.</p>
             : (
               <div className="max-h-80 overflow-y-auto">
                 <table className="w-full">

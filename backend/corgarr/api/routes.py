@@ -386,11 +386,40 @@ def refresh_series(series_id: int, db: Session = Depends(get_db), _: User = admi
 
 
 @router.delete("/series/{series_id}")
-def delete_series(series_id: int, db: Session = Depends(get_db), _: User = admin_dep):
-    """Remove a series from the database. Files on disk are left alone."""
+def delete_series(series_id: int, files: str = "keep", db: Session = Depends(get_db), _: User = admin_dep):
+    """Remove a series from the database.
+
+    files says what happens to its files in the library: 'keep' leaves them, 'recycle'
+    moves them to <library>/.recycle, 'delete' removes them for good. Only files CorgArr
+    has on record for this series are touched; downloads in qBittorrent are not.
+    """
+    from pathlib import Path
+
+    from ..importer import library_import, pipeline
+
+    if files not in ("keep", "recycle", "delete"):
+        raise HTTPException(422, "files must be keep, recycle or delete")
     series = _or_404(db.get(Series, series_id), "Series")
     issue_ids = [i.id for i in series.issues] or [-1]
     edition_ids = [e.id for e in series.editions] or [-1]
+    if files != "keep":
+        records = db.query(LibraryFile).filter(
+            LibraryFile.recycled.is_(False),
+            LibraryFile.issue_id.in_(issue_ids) | LibraryFile.edition_id.in_(edition_ids)).all()
+        folders = {Path(r.path).parent for r in records}
+        if files == "recycle":
+            pipeline.recycle(db, records)
+            db.flush()  # save the moves before the series' file records are cleared below
+        else:
+            for record in records:
+                try:
+                    Path(record.path).unlink(missing_ok=True)
+                except OSError as exc:
+                    raise HTTPException(500, f"Could not delete {Path(record.path).name}: {exc.strerror}. Nothing else was changed.")
+        for folder in folders:
+            library_import._remove_empty_dirs(folder)
+        verb = "moved to .recycle" if files == "recycle" else "deleted"
+        log(db, "series", f"Removed '{series.title}': {len(records)} file(s) {verb}")
     db.query(LibraryFile).filter(LibraryFile.issue_id.in_(issue_ids) | LibraryFile.edition_id.in_(edition_ids)).delete(
         synchronize_session=False)
     db.query(TorrentFile).filter(TorrentFile.issue_id.in_(issue_ids) | TorrentFile.edition_id.in_(edition_ids)).update(
@@ -436,10 +465,10 @@ def search_issue_now(issue_id: int, db: Session = Depends(get_db), _: User = adm
 @router.get("/series/{series_id}/releases")
 def series_releases(series_id: int, issue_id: int | None = None, indexers_too: bool = True,
                     db: Session = Depends(get_db), _: User = admin_dep):
-    """Interactive search: every release CorgArr can get for a series or one issue.
+    """Interactive search, torrents only: every release for a series or one issue.
 
-    'local' are ready to grab: files in loaded packs and chapters on the linked Suwayomi
-    source. 'indexer' are torrents found now; loading one makes its files appear as local.
+    'local' are ready to grab: files in loaded packs. 'indexer' are torrents found now;
+    loading one makes its files appear as local. Suwayomi has its own tab and endpoints.
     """
     series = _or_404(db.get(Series, series_id), "Series")
     issue = _or_404(db.get(Issue, issue_id), "Issue") if issue_id else None
@@ -463,16 +492,6 @@ def series_releases(series_id: int, issue_id: int | None = None, indexers_too: b
         local.append({"source": "pack", "ref": c.ref, "title": c.title.split("/")[-1], "from": tf.torrent.name,
                       "format": c.format, "size": tf.size, "covers": covers(c.issue_ids), "issue_id": c.issue_id,
                       "improves": any(cov.get(i, -1) < rank for i in c.issue_ids)})
-    if series.suwayomi_manga_id:
-        try:
-            for c in suwayomi.candidates(suwayomi.from_settings(settings), series):
-                if issue and c.issue_id != issue.id:
-                    continue
-                local.append({"source": "suwayomi", "ref": c.ref, "title": c.title, "from": "Suwayomi source",
-                              "format": "issue", "size": 0, "covers": covers(c.issue_ids), "issue_id": c.issue_id,
-                              "improves": cov.get(c.issue_id, -1) < profile.rank("issue")})
-        except Exception as exc:
-            errors.append(f"Suwayomi: {safe_error(exc)}")
     local.sort(key=lambda r: (-profile.rank(r["format"]), r["title"]))
 
     found = []
@@ -858,9 +877,102 @@ def sw_extension_action(body: ExtensionAction, db: Session = Depends(get_db), _:
     return {"ok": True}
 
 
+def _source_kinds(db: Session) -> dict[str, str]:
+    import json
+
+    try:
+        kinds = json.loads(get_settings(db).get("suwayomi_source_kinds") or "{}")
+        return kinds if isinstance(kinds, dict) else {}
+    except ValueError:
+        return {}
+
+
 @router.get("/suwayomi/sources")
-def sw_sources(db: Session = Depends(get_db), _: User = admin_dep):
-    return _upstream(_sw(db).sources)
+def sw_sources(kind: str | None = None, db: Session = Depends(get_db), _: User = admin_dep):
+    """Installed sources with what each is used for. kind keeps those for comics or for manga."""
+    kinds = _source_kinds(db)
+    out = []
+    for source in _upstream(_sw(db).sources):
+        if str(source["id"]) == "0":  # Suwayomi's local folder source
+            continue
+        used_for = kinds.get(str(source["id"]), "both")
+        if kind and used_for not in (kind, "both"):
+            continue
+        out.append(source | {"kind": used_for})
+    return out
+
+
+class SourceKind(BaseModel):
+    kind: str  # comic | manga | both
+
+
+@router.put("/suwayomi/sources/{source_id}/kind")
+def set_source_kind(source_id: str, body: SourceKind, db: Session = Depends(get_db), _: User = admin_dep):
+    import json
+
+    if body.kind not in ("comic", "manga", "both"):
+        raise HTTPException(422, "Kind must be comic, manga or both")
+    kinds = _source_kinds(db)
+    if body.kind == "both":
+        kinds.pop(source_id, None)
+    else:
+        kinds[source_id] = body.kind
+    set_settings(db, {"suwayomi_source_kinds": json.dumps(kinds)})
+    return {"ok": True}
+
+
+def _chapters(db: Session, series: Series) -> list[dict]:
+    """The linked source's chapters, each with the library issue it is and whether it is needed."""
+    sw = _sw(db)
+    by_sort = {i.sort: i for i in series.issues if i.sort is not None}
+    cov = engine.coverage(db, series)
+    busy = {g.ref for g in db.query(Grab).filter_by(source="suwayomi", status="pending", series_id=series.id)}
+    rows, seen = [], set()
+    for ch in sorted(_upstream(sw.fetch_chapters, series.suwayomi_manga_id), key=lambda c: (c["chapterNumber"], c["sourceOrder"])):
+        issue = by_sort.get(float(ch["chapterNumber"]))
+        duplicate = bool(issue) and issue.id in seen  # another scanlation of a chapter listed above
+        if issue:
+            seen.add(issue.id)
+        rows.append({
+            "chapter_id": ch["id"], "name": ch["name"], "number": ch["chapterNumber"], "scanlator": ch.get("scanlator"),
+            "issue_id": issue.id if issue else None, "issue_number": issue.number if issue else None,
+            "have": bool(issue) and cov.get(issue.id, -1) >= 0, "downloading": str(ch["id"]) in busy, "duplicate": duplicate,
+        })
+    return rows
+
+
+@router.get("/series/{series_id}/suwayomi/chapters")
+def sw_chapters(series_id: int, db: Session = Depends(get_db), _: User = admin_dep):
+    series = _or_404(db.get(Series, series_id), "Series")
+    if not series.suwayomi_manga_id:
+        return {"linked": False, "chapters": []}
+    return {"linked": True, "chapters": _chapters(db, series)}
+
+
+class ChapterDownload(BaseModel):
+    chapter_ids: list[int] | None = None  # none: every chapter of an issue that is not on disk
+
+
+@router.post("/series/{series_id}/suwayomi/download")
+def sw_download(series_id: int, body: ChapterDownload, db: Session = Depends(get_db), _: User = admin_dep):
+    """Download chapters from the linked source: the ones named, or all that are missing."""
+    series = _or_404(db.get(Series, series_id), "Series")
+    if not series.suwayomi_manga_id:
+        raise HTTPException(422, "Link a Suwayomi source first")
+    with tasks._lock:
+        rows = _chapters(db, series)
+        if body.chapter_ids is None:
+            chosen = [r for r in rows if r["issue_id"] and not r["have"] and not r["duplicate"]]
+        else:
+            chosen = [r for r in rows if r["chapter_id"] in set(body.chapter_ids)]
+            if any(not r["issue_id"] for r in chosen):
+                raise HTTPException(422, "A chosen chapter matches no issue of this series. Refresh the metadata first.")
+        chosen = [r for r in chosen if not r["downloading"]]
+        cands = [engine.Candidate("suwayomi", str(r["chapter_id"]), "issue", frozenset([r["issue_id"]]),
+                                  title=r["name"], issue_id=r["issue_id"]) for r in chosen]
+        _upstream(suwayomi.grab, db, _sw(db), series, cands)
+        db.commit()
+    return {"queued": len(cands)}
 
 
 @router.get("/suwayomi/search")

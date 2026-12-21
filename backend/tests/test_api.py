@@ -198,3 +198,81 @@ def test_interactive_search_lists_releases_and_grabs_by_hand(client, db, tmp_pat
     assert wanted["missing_count"] == 6 and wanted["downloading_count"] == 2
     result = client.post(f"/api/series/{sid}/search").json()
     assert result["grabbed"] >= 3 and result["still_missing"] == 0
+
+
+def test_suwayomi_sources_have_a_kind_and_chapters_download(client, monkeypatch):
+    from corgarr.api import routes
+
+    class FakeSuwayomi:
+        queued: list = []
+
+        def sources(self):
+            return [{"id": "0", "displayName": "Local source"}, {"id": "11", "displayName": "Weeb Central (EN)"},
+                    {"id": "22", "displayName": "Read Comics Online (EN)"}]
+
+        def fetch_chapters(self, manga_id):
+            return [{"id": 100 + n, "name": f"Chapter {n}", "chapterNumber": float(n), "sourceOrder": n, "scanlator": None}
+                    for n in (1, 2, 3, 9)] + [{"id": 150, "name": "Chapter 2 (other group)", "chapterNumber": 2.0, "sourceOrder": 50, "scanlator": "x"}]
+
+        def enqueue(self, ids):
+            FakeSuwayomi.queued += ids
+
+    monkeypatch.setattr(routes, "_sw", lambda db: FakeSuwayomi())
+    _admin(client)
+    assert [s["kind"] for s in client.get("/api/suwayomi/sources").json()] == ["both", "both"]  # local source is hidden
+    client.put("/api/suwayomi/sources/11/kind", json={"kind": "manga"})
+    client.put("/api/suwayomi/sources/22/kind", json={"kind": "comic"})
+    assert [s["id"] for s in client.get("/api/suwayomi/sources", params={"kind": "comic"}).json()] == ["22"]
+    assert [s["id"] for s in client.get("/api/suwayomi/sources", params={"kind": "manga"}).json()] == ["11"]
+    assert client.put("/api/suwayomi/sources/11/kind", json={"kind": "anime"}).status_code == 422
+
+    sid = client.post("/api/series", json={"provider": "fake", "provider_id": "7", "monitor": False}).json()["id"]
+    assert client.get(f"/api/series/{sid}/suwayomi/chapters").json() == {"linked": False, "chapters": []}
+    client.patch(f"/api/series/{sid}", json={"suwayomi_manga_id": 5})
+    chapters = client.get(f"/api/series/{sid}/suwayomi/chapters").json()["chapters"]
+    assert [(c["number"], c["issue_number"], c["duplicate"]) for c in chapters] == [
+        (1.0, "1", False), (2.0, "2", False), (2.0, "2", True), (3.0, "3", False), (9.0, None, False)]
+
+    # One chapter by hand, then everything still missing: no duplicates, nothing queued twice.
+    assert client.post(f"/api/series/{sid}/suwayomi/download", json={"chapter_ids": [102]}).json() == {"queued": 1}
+    assert client.post(f"/api/series/{sid}/suwayomi/download", json={}).json() == {"queued": 2}
+    assert FakeSuwayomi.queued == [102, 101, 103]
+    assert client.post(f"/api/series/{sid}/suwayomi/download", json={"chapter_ids": [109]}).status_code == 422
+    # Interactive search is torrents only.
+    assert client.get(f"/api/series/{sid}/releases").json()["local"] == []
+
+
+def test_removing_a_series_can_keep_recycle_or_delete_its_files(client, db):
+    from pathlib import Path
+
+    from corgarr.config import env
+    from corgarr.models import Issue, LibraryFile, Series
+
+    _admin(client)
+
+    def series_with_file(name: str):
+        detail = client.post("/api/series", json={"provider": "fake", "provider_id": "7"}).json()
+        folder = env.library_dir / "comics" / name
+        folder.mkdir(parents=True)
+        path = folder / "Saga #001.cbz"
+        path.write_bytes(b"x")
+        (folder / "notes.txt").write_text("mine") if name == "Kept" else None
+        db.add(LibraryFile(path=str(path), issue_id=detail["issues"][0]["id"], format="issue", source="import", size=1))
+        db.commit()
+        return detail["id"], path
+
+    sid, path = series_with_file("Kept")
+    assert client.delete(f"/api/series/{sid}", params={"files": "bogus"}).status_code == 422
+    assert client.delete(f"/api/series/{sid}").status_code == 200
+    assert path.is_file() and db.query(Series).count() == 0 and db.query(LibraryFile).count() == 0
+
+    sid, path = series_with_file("Recycled")
+    assert client.delete(f"/api/series/{sid}", params={"files": "recycle"}).status_code == 200
+    assert not path.exists() and (env.library_dir / ".recycle" / "Saga #001.cbz").is_file()
+    assert not path.parent.exists()  # the emptied series folder goes too
+
+    sid, path = series_with_file("Deleted")
+    assert client.delete(f"/api/series/{sid}", params={"files": "delete"}).status_code == 200
+    assert not path.exists() and not path.parent.exists()
+    # A file CorgArr has no record of is never touched.
+    assert (env.library_dir / "comics" / "Kept" / "notes.txt").is_file()

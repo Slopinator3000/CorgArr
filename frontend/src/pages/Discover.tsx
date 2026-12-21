@@ -2,7 +2,9 @@ import { useQuery } from "@tanstack/react-query";
 import { useEffect, useState, type FormEvent } from "react";
 import { Link } from "react-router-dom";
 import { api, type SearchResult } from "../api";
+import { useUser } from "../main";
 import { Badge, Button, ErrorNote, post, useAction } from "../ui";
+import { SourceSearch } from "./SuwayomiTab";
 
 type Status = "available" | "partial" | "requested" | "pending" | null;
 type Item = SearchResult & { status: Status; description?: string | null };
@@ -38,6 +40,20 @@ function Details({ item, onClose }: { item: Item; onClose: () => void }) {
     () => post("/requests", item.series_id ? { series_id: item.series_id } : { provider: item.provider, provider_id: item.provider_id }),
     [["discover"], ["discover-search"], ["requests"], ["series"]],
   );
+  // Admins can add the series and link it to a Suwayomi source in one step.
+  const admin = useUser().role === "admin";
+  const [linking, setLinking] = useState(false);
+  const [linked, setLinked] = useState<number | null>(null);
+  const link = useAction(
+    async (mangaId: number) => {
+      const made = item.series_id
+        ? { series_id: item.series_id }
+        : await post("/requests", { provider: item.provider, provider_id: item.provider_id }) as { series_id: number };
+      await api(`/series/${made.series_id}`, { method: "PATCH", body: { suwayomi_manga_id: mangaId } });
+      setLinked(made.series_id);
+    },
+    [["discover"], ["discover-search"], ["requests"], ["series"]],
+  );
   useEffect(() => {
     const close = (e: KeyboardEvent) => { if (e.key === "Escape") onClose(); };
     window.addEventListener("keydown", close);
@@ -48,7 +64,7 @@ function Details({ item, onClose }: { item: Item; onClose: () => void }) {
   return (
     <div className="fixed inset-0 z-20 flex items-end justify-center bg-black/70 p-0 sm:items-center sm:p-6" onClick={onClose}>
       <div role="dialog" aria-modal="true" aria-label={item.title} onClick={(e) => e.stopPropagation()}
-        className="flex max-h-full w-full max-w-2xl gap-5 overflow-y-auto rounded-t-xl border border-line bg-main p-5 sm:rounded-xl">
+        className="flex max-h-full w-full max-w-3xl gap-5 overflow-y-auto rounded-t-xl border border-line bg-main p-5 sm:rounded-xl">
         {item.cover_url && <img src={item.cover_url} alt="" className="hidden h-64 rounded-lg sm:block" />}
         <div className="min-w-0 flex-1">
           <h1 className="leading-tight">{item.title} {item.year && <span className="font-normal text-muted">({item.year})</span>}</h1>
@@ -65,8 +81,25 @@ function Details({ item, onClose }: { item: Item; onClose: () => void }) {
             )}
             {request.isSuccess && <span className="self-center text-sm text-success">Request sent.</span>}
             {item.series_id && <Link to={`/series/${item.series_id}`}><Button>Open series</Button></Link>}
+            {admin && !linking && !linked && <Button onClick={() => setLinking(true)}>Link a Suwayomi source…</Button>}
             <Button onClick={onClose}>Close</Button>
           </div>
+          {admin && linking && !linked && (
+            <div className="mt-4 border-t border-line pt-3">
+              <p className="mb-2 text-sm text-muted">
+                Find this title on a source. Linking {item.series_id ? "it" : "adds the series to the library, monitored, and"} downloads
+                its missing {unit} from that source.
+              </p>
+              <SourceSearch kind={item.kind} title={item.title} action={item.series_id ? "Link" : "Add and link"}
+                picking={link.isPending} onPick={(id) => link.mutate(id)} />
+              <ErrorNote error={link.error} />
+            </div>
+          )}
+          {linked && (
+            <p className="mt-3 text-sm text-success">
+              Linked. <Link className="underline" to={`/series/${linked}`}>Open the series</Link> to see its Suwayomi tab.
+            </p>
+          )}
         </div>
       </div>
     </div>
