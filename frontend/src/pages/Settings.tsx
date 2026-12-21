@@ -13,32 +13,37 @@ const FIELDS: { key: string; label: string; hint?: string; secret?: boolean; tog
   { group: "Metadata", key: "metron_username", label: "Metron username" },
   { group: "Metadata", key: "metron_password", label: "Metron password", secret: true },
   { group: "Suwayomi", key: "suwayomi_url", label: "Server address", hint: "The built-in server is at http://127.0.0.1:4567." },
-  { group: "Library", key: "indexer_auto_search", label: "Search the indexers for packs when a monitored issue is in no loaded pack", toggle: true },
-  { group: "Library", key: "auto_approve", label: "Approve user requests automatically", toggle: true },
-  { group: "Library", key: "convert_to_cbz", label: "Convert CBR, CB7, CBT, RAR, 7z and ZIP files to verified CBZ when they enter the library", toggle: true },
-  { group: "Library", key: "recycle_superseded", label: "Move single issues to .recycle when a collected edition replaces them", toggle: true },
+  { group: "Downloads", key: "indexer_auto_search", label: "Search the indexers for packs when a monitored issue is in no loaded pack", toggle: true },
+  { group: "Requests", key: "auto_approve", label: "Approve user requests automatically", toggle: true },
+  { group: "Files", key: "convert_to_cbz", label: "Convert CBR, CB7, CBT, RAR, 7z and ZIP files to verified CBZ when they enter the library", toggle: true },
+  { group: "Files", key: "recycle_superseded", label: "Move single issues to .recycle when a collected edition replaces them", toggle: true },
 ];
 
-function General() {
+/** One tab's settings: only its own fields are loaded into the form and saved. */
+function SettingsForm({ groups, test }: { groups: string[]; test?: "qbittorrent" | "suwayomi" }) {
+  const fields = FIELDS.filter((f) => groups.includes(f.group));
   const saved = useQuery({ queryKey: ["settings"], queryFn: () => api<Record<string, string>>("/settings") });
   const [form, setForm] = useState<Record<string, string>>({});
-  useEffect(() => { if (saved.data) setForm(saved.data); }, [saved.data]);
+  useEffect(() => {
+    if (saved.data) setForm(Object.fromEntries(fields.map((f) => [f.key, saved.data[f.key] ?? ""])));
+  }, [saved.data]);
   const save = useAction(() => api("/settings", { method: "PUT", body: form }), [["settings"]]);
-  const test = useAction(() => api<Record<string, string>>("/settings/test"));
-  const groups = [...new Set(FIELDS.map((f) => f.group))];
+  const check = useAction(() => api<Record<string, string>>("/settings/test"));
+  const result = test && (check.data as Record<string, string> | undefined)?.[test];
   return (
     <form onSubmit={(e) => { e.preventDefault(); save.mutate(); }}>
       {groups.map((group) => (
         <fieldset key={group}>
-          <h2>{group}</h2>
-          <div className="grid gap-3 sm:grid-cols-2">
-            {FIELDS.filter((f) => f.group === group).map((f) => f.toggle ? (
-              <label key={f.key} className="flex items-center gap-2 text-sm sm:col-span-2">
-                <input type="checkbox" checked={form[f.key] === "true"} onChange={(e) => setForm({ ...form, [f.key]: String(e.target.checked) })} />
+          {groups.length > 1 && <h2>{group}</h2>}
+          <div className="grid max-w-3xl gap-4 sm:grid-cols-2">
+            {fields.filter((f) => f.group === group).map((f) => f.toggle ? (
+              <label key={f.key} className="flex items-start gap-2 text-sm sm:col-span-2">
+                <input type="checkbox" className="mt-0.5" checked={form[f.key] === "true"}
+                  onChange={(e) => setForm({ ...form, [f.key]: String(e.target.checked) })} />
                 {f.label}
               </label>
             ) : (
-              <label key={f.key} className="flex flex-col gap-1 text-sm">
+              <label key={f.key} className={`flex flex-col gap-1 text-sm ${f.hint ? "sm:col-span-2" : ""}`}>
                 {f.label}
                 <input type={f.secret ? "password" : "text"} value={form[f.key] ?? ""} autoComplete="off"
                   onChange={(e) => setForm({ ...form, [f.key]: e.target.value })} />
@@ -48,19 +53,13 @@ function General() {
           </div>
         </fieldset>
       ))}
-      <div className="mt-4 flex items-center gap-2">
-        <Button tone="primary" disabled={save.isPending}>Save settings</Button>
-        <Button type="button" disabled={test.isPending} onClick={() => test.mutate()}>Test connections</Button>
+      <div className="mt-5 flex flex-wrap items-center gap-2">
+        <Button tone="primary" disabled={save.isPending}>Save</Button>
+        {test && <Button type="button" disabled={check.isPending} onClick={() => check.mutate()}>{check.isPending ? "Testing…" : "Test connection"}</Button>}
         {save.isSuccess && <span className="text-sm text-success">Saved.</span>}
+        {result && <span className={`text-sm ${result.startsWith("OK") ? "text-success" : "text-error"}`}>{result}</span>}
       </div>
-      <ErrorNote error={saved.error ?? save.error ?? test.error} />
-      {!!test.data && (
-        <ul className="mt-2 text-sm">
-          {Object.entries(test.data as Record<string, string>).map(([name, result]) => (
-            <li key={name}><span className="text-muted">{name}:</span> {result}</li>
-          ))}
-        </ul>
-      )}
+      <ErrorNote error={saved.error ?? save.error ?? check.error} />
     </form>
   );
 }
@@ -116,7 +115,7 @@ function Profiles() {
   }), [["profiles"]]);
   return (
     <>
-      <h2>Format profiles</h2>
+      
       <ErrorNote error={profiles.error ?? add.error} />
       <div className="grid gap-3 lg:grid-cols-2">{profiles.data?.map((p) => <ProfileEditor key={p.id} profile={p} />)}</div>
       <Button className="mt-3" onClick={() => add.mutate()}>Add profile</Button>
@@ -140,7 +139,7 @@ function Indexers() {
   const nyaa = form.kind === "nyaa";
   return (
     <>
-      <h2>Indexers</h2>
+      
       <p className="mb-2 text-sm text-muted">
         Jackett and Prowlarr indexers are added by their Torznab address and API key. A torrent found by an indexer is
         loaded into qBittorrent as a pack with nothing downloading; CorgArr then turns on only the files it needs.
@@ -258,7 +257,7 @@ function Users() {
   const remove = useAction((id: number) => api(`/users/${id}`, { method: "DELETE" }), [["users"]]);
   return (
     <>
-      <h2>Users</h2>
+      
       <ErrorNote error={users.error ?? add.error ?? remove.error} />
       <ul className="text-sm">
         {users.data?.map((u) => (
@@ -283,15 +282,47 @@ function Users() {
   );
 }
 
+const TABS: { id: string; label: string; about: string }[] = [
+  { id: "general", label: "General", about: "How requests, searches and files are handled." },
+  { id: "client", label: "Download client", about: "The qBittorrent that does all torrent transfers. CorgArr only calls its Web API." },
+  { id: "indexers", label: "Indexers", about: "" },
+  { id: "metadata", label: "Metadata", about: "Where series, issue and cover data come from. Manga uses AniList and needs no key." },
+  { id: "suwayomi", label: "Suwayomi", about: "" },
+  { id: "profiles", label: "Format profiles", about: "" },
+  { id: "users", label: "Users", about: "" },
+];
+
 export default function Settings() {
+  const fromHash = () => TABS.find((t) => t.id === window.location.hash.slice(1))?.id ?? "general";
+  const [tab, setTab] = useState(fromHash);
+  useEffect(() => {
+    const onHash = () => setTab(fromHash());
+    window.addEventListener("hashchange", onHash);
+    return () => window.removeEventListener("hashchange", onHash);
+  }, []);
+  const current = TABS.find((t) => t.id === tab)!;
   return (
     <>
       <h1>Settings</h1>
-      <General />
-      <Indexers />
-      <Profiles />
-      <Extensions />
-      <Users />
+      <div role="tablist" className="mt-3 flex gap-1 overflow-x-auto overflow-y-hidden border-b border-line">
+        {TABS.map((t) => (
+          <button key={t.id} role="tab" aria-selected={t.id === tab} onClick={() => { window.location.hash = t.id; }}
+            className={`whitespace-nowrap border-b-2 px-3 py-2 text-sm ${
+              t.id === tab ? "border-brand text-brand" : "border-transparent text-muted hover:text-ink"}`}>
+            {t.label}
+          </button>
+        ))}
+      </div>
+      <div role="tabpanel" className="settings-panel pt-4">
+        {current.about && <p className="mb-4 text-sm text-muted">{current.about}</p>}
+        {tab === "general" && <SettingsForm groups={["Requests", "Downloads", "Files"]} />}
+        {tab === "client" && <SettingsForm groups={["qBittorrent"]} test="qbittorrent" />}
+        {tab === "indexers" && <Indexers />}
+        {tab === "metadata" && <SettingsForm groups={["Metadata"]} />}
+        {tab === "suwayomi" && (<><SettingsForm groups={["Suwayomi"]} test="suwayomi" /><Extensions /></>)}
+        {tab === "profiles" && <Profiles />}
+        {tab === "users" && <Users />}
+      </div>
     </>
   );
 }

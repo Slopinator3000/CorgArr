@@ -31,6 +31,10 @@ Then, under **Settings**:
 3. **Metadata**: a ComicVine API key (free) for comics. Manga uses AniList and MangaUpdates and needs no key. A Metron account is optional.
 4. **Suwayomi extensions**: add the index URL of an extension repository, then install sources. Suwayomi ships with none.
 
+## Discover and requests
+
+Everyone lands on **Discover**: trending and popular manga from AniList, comics with an issue on sale in the last two weeks from ComicVine (when a key is set), and the library's latest additions. A card opens a summary with a **Request** button and shows whether the series is available, requested or awaiting approval. Regular users see only Discover and Requests; the library, queue, packs, import and settings pages are for admins.
+
 ## Importing an existing collection
 
 Put the folders anywhere under the library folder and open **Import**. CorgArr groups the comic files it does not manage yet by folder and series name, suggests a metadata match for each group, and shows a preview. Importing moves and renames the files into the series folder and marks those issues as on disk. Files that match nothing stay where they are.

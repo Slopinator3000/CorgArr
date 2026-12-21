@@ -9,6 +9,7 @@ from .mangaupdates import latest_chapter
 URL = "https://graphql.anilist.co"
 FIELDS = "id title { romaji english } startDate { year } chapters volumes coverImage { large } description(asHtml: false)"
 SEARCH = f"query ($q: String) {{ Page(perPage: 20) {{ media(search: $q, type: MANGA) {{ {FIELDS} }} }} }}"
+LIST = f"query ($sort: [MediaSort]) {{ Page(perPage: 24) {{ media(type: MANGA, sort: $sort, isAdult: false) {{ {FIELDS} }} }} }}"
 ONE = f"query ($id: Int) {{ Media(id: $id, type: MANGA) {{ {FIELDS} }} }}"
 
 
@@ -36,6 +37,13 @@ class AniList(Provider):
 
     def search(self, query: str) -> list[SeriesResult]:
         return [SeriesResult(**self._result(m)) for m in self._gql(SEARCH, {"q": query})["Page"]["media"]]
+
+    def discover(self) -> dict[str, list[SeriesResult]]:
+        out = {}
+        for heading, sort in (("Trending manga", "TRENDING_DESC"), ("Popular manga", "POPULARITY_DESC")):
+            media = self._gql(LIST, {"sort": [sort]})["Page"]["media"]
+            out[heading] = [SeriesResult(**self._result(m)) for m in media]
+        return out
 
     def fetch(self, provider_id: str) -> SeriesData:
         m = self._gql(ONE, {"id": int(provider_id)})["Media"]

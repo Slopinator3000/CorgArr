@@ -196,15 +196,73 @@ def update_profile(profile_id: int, body: ProfileBody, db: Session = Depends(get
 
 
 # Metadata search and series ------------------------------------------------------
+def _statuses(db: Session) -> dict[int, str]:
+    """What a requester sees for each library series: available, partial, requested or pending."""
+    asked: dict[int, str] = {}
+    for r in db.query(Request).filter(Request.status.in_(("pending", "approved"))):
+        if asked.get(r.series_id) != "requested":
+            asked[r.series_id] = "requested" if r.status == "approved" else "pending"
+    out = {}
+    for s in db.query(Series):
+        cov = engine.coverage(db, s)
+        have = sum(1 for rank in cov.values() if rank >= 0)
+        if cov and have == len(cov):
+            out[s.id] = "available"
+        elif have:
+            out[s.id] = "partial"
+        elif s.id in asked:
+            out[s.id] = asked[s.id]
+        elif s.monitored:
+            out[s.id] = "requested"
+    return out
+
+
+def _card(series: Series) -> dict:
+    return {"provider": series.provider, "provider_id": series.provider_id, "kind": series.kind,
+            "title": series.title, "year": series.year, "publisher": series.publisher,
+            "cover_url": series.cover_url, "description": series.description,
+            "issue_count": len(series.issues), "series_id": series.id}
+
+
+@router.get("/discover")
+def discover(db: Session = Depends(get_db), _: User = user_dep):
+    """The landing page: trending and new series from the metadata sources, plus the library's latest."""
+    sections, errors = metadata.discover(get_settings(db))
+    in_library = {(s.provider, s.provider_id): s.id for s in db.query(Series)}
+    status = _statuses(db)
+    out = []
+    for heading, results in sections.items():
+        items = []
+        for r in results:
+            series_id = in_library.get((r.provider, r.provider_id))
+            items.append(asdict(r) | {"series_id": series_id, "status": status.get(series_id)})
+        if items:
+            out.append({"title": heading, "items": items})
+    recent, seen = [], set()
+    for f in db.query(LibraryFile).filter(LibraryFile.recycled.is_(False)).order_by(LibraryFile.added.desc()).limit(400):
+        owner = db.get(Issue, f.issue_id) if f.issue_id else db.get(Edition, f.edition_id) if f.edition_id else None
+        if owner and owner.series_id not in seen:
+            seen.add(owner.series_id)
+            recent.append(_card(owner.series) | {"status": status.get(owner.series_id)})
+        if len(recent) >= 24:
+            break
+    if recent:
+        out.insert(0, {"title": "Recently added", "items": recent})
+    return {"sections": out, "errors": errors}
+
+
 @router.get("/search")
 def search(q: str, kind: str = "comic", db: Session = Depends(get_db), _: User = user_dep):
     found, errors = [], []
     in_library = {(s.provider, s.provider_id): s.id for s in db.query(Series)}
+    status = _statuses(db)
     for provider in metadata.providers(get_settings(db)).values():
         if provider.kind != kind:
             continue
         try:
-            found += [asdict(r) | {"series_id": in_library.get((r.provider, r.provider_id))} for r in provider.search(q)]
+            for r in provider.search(q):
+                series_id = in_library.get((r.provider, r.provider_id))
+                found.append(asdict(r) | {"series_id": series_id, "status": status.get(series_id)})
         except Exception as exc:
             errors.append(f"{provider.name}: {exc}")
     if kind == "comic" and not found and not errors and not any(

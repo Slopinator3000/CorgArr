@@ -81,3 +81,18 @@ def test_request_flow(client):
     assert client.post(f"/api/requests/{req['id']}/approve").json()["status"] == "approved"
     detail = client.get(f"/api/series/{req['series_id']}").json()
     assert all(i["monitored"] for i in detail["issues"])
+
+
+def test_discover_shows_sections_and_request_status(client, monkeypatch):
+    monkeypatch.setattr(metadata, "discover", lambda settings: ({"Trending": [SeriesResult("fake", "7", "comic", "Saga", 2012)]}, []))
+    _admin(client)
+    client.post("/api/users", json={"username": "reader", "password": "password2"})
+    client.cookies.clear()
+    client.post("/api/auth/login", json={"username": "reader", "password": "password2"})
+    (section,) = client.get("/api/discover").json()["sections"]
+    assert section["title"] == "Trending" and section["items"][0]["status"] is None
+
+    client.post("/api/requests", json={"provider": "fake", "provider_id": "7"})
+    item = client.get("/api/discover").json()["sections"][0]["items"][0]
+    assert item["status"] == "pending" and item["series_id"]
+    assert client.get("/api/search", params={"q": "saga"}).json()["results"][0]["status"] == "pending"

@@ -53,6 +53,34 @@ class Provider:
     def fetch(self, provider_id: str) -> SeriesData:
         raise NotImplementedError
 
+    def discover(self) -> dict[str, list[SeriesResult]]:
+        """Lists for the Discover page, by heading. Empty when the source has none."""
+        return {}
+
+
+_discover_cache: dict[str, tuple[float, dict[str, list[SeriesResult]]]] = {}
+DISCOVER_TTL = 6 * 3600
+
+
+def discover(settings: dict[str, str]) -> tuple[dict[str, list[SeriesResult]], list[str]]:
+    """Discover lists from every configured source, cached for six hours."""
+    import time
+
+    sections: dict[str, list[SeriesResult]] = {}
+    errors = []
+    for name, provider in providers(settings).items():
+        cached = _discover_cache.get(name)
+        if not cached or time.time() - cached[0] > DISCOVER_TTL:
+            try:
+                cached = (time.time(), provider.discover())
+                _discover_cache[name] = cached
+            except Exception as exc:
+                errors.append(f"{name}: {type(exc).__name__}: {exc}"[:200])
+                if not cached:
+                    continue
+        sections.update(cached[1])
+    return sections, errors
+
 
 def providers(settings: dict[str, str]) -> dict[str, Provider]:
     from .anilist import AniList

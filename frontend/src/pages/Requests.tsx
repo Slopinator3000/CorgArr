@@ -20,7 +20,7 @@ export default function Requests() {
     <>
       <h1>Requests</h1>
       <ErrorNote error={requests.error ?? decide.error} />
-      {requests.data?.length === 0 && <div className="mt-4"><Empty>No requests yet. Search the library page and request a series.</Empty></div>}
+      {requests.data?.length === 0 && <div className="mt-4"><Empty>No requests yet. Find a series on the Discover page and request it.</Empty></div>}
       {!!requests.data?.length && (
         <table className="mt-4 w-full">
           <thead><tr><th>Series</th><th>Scope</th>{admin && <th>User</th>}<th>Asked</th><th>Status</th><th /></tr></thead>

@@ -75,14 +75,32 @@ function AddSeries() {
 
 export default function Library() {
   const series = useQuery({ queryKey: ["series"], queryFn: () => api<SeriesSummary[]>("/series") });
+  const [filter, setFilter] = useState("");
+  const [show, setShow] = useState("all");
+  const text = filter.trim().toLowerCase();
+  const shown = series.data?.filter((s) =>
+    (!text || s.title.toLowerCase().includes(text)) &&
+    (show === "all" || (show === "missing" ? s.have_count < s.issue_count : show === "monitored" ? s.monitored : s.kind === show)));
   return (
     <>
+      <h1>Library</h1>
+      <p className="mb-3 mt-1 text-sm text-muted">Add a series directly, without a request.</p>
       <AddSeries />
-      <h2>Library</h2>
+      <div className="mb-3 mt-6 flex flex-wrap items-center gap-2">
+        <input className="w-64" placeholder="Filter by title" value={filter} onChange={(e) => setFilter(e.target.value)} />
+        <select value={show} onChange={(e) => setShow(e.target.value)} aria-label="Show">
+          <option value="all">All series</option>
+          <option value="comic">Comics</option>
+          <option value="manga">Manga</option>
+          <option value="monitored">Monitored</option>
+          <option value="missing">Missing issues</option>
+        </select>
+        <span className="text-sm text-muted">{shown?.length ?? 0} of {series.data?.length ?? 0} series</span>
+      </div>
       <ErrorNote error={series.error} />
       {series.data?.length === 0 && <Empty>Nothing here yet. Search above to add your first series.</Empty>}
       <div className="grid grid-cols-2 gap-4 sm:grid-cols-4 lg:grid-cols-6">
-        {series.data?.map((s) => (
+        {shown?.map((s) => (
           <Link key={s.id} to={`/series/${s.id}`} className="group">
             <Cover url={s.cover_url} title={s.title} />
             <div className="mt-1 truncate text-sm font-medium group-hover:text-primary">{s.title}</div>
