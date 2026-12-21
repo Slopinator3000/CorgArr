@@ -31,6 +31,14 @@ Then, under **Settings**:
 3. **Metadata**: a ComicVine API key (free) for comics. Manga uses AniList and MangaUpdates and needs no key. A Metron account is optional.
 4. **Suwayomi extensions**: add the index URL of an extension repository, then install sources. Suwayomi ships with none.
 
+## Importing an existing collection
+
+Put the folders anywhere under the library folder and open **Import**. CorgArr groups the comic files it does not manage yet by folder and series name, suggests a metadata match for each group, and shows a preview. Importing moves and renames the files into the series folder and marks those issues as on disk. Files that match nothing stay where they are.
+
+## Indexers
+
+Under **Settings**, add Jackett or Prowlarr indexers by their Torznab address and API key, or nyaa.si by its RSS feed. A torrent found by an indexer is loaded into qBittorrent as a pack with nothing downloading; the pack index then turns on only the files the library needs. Search by hand on the **Packs** page, or leave automatic search on: a series that still misses monitored issues is searched at most twice a day and at most two matching torrents are loaded per search.
+
 ## How it decides what to download
 
 Each issue has a coverage: the best format on disk that contains it. For every monitored issue below the profile's cutoff, CorgArr collects the releases it knows about (indexed pack files, chapters on a linked Suwayomi source), takes the best format first, and skips anything that would not improve an issue. When a collected edition replaces single issues, the singles move to `<library>/.recycle`; nothing is deleted.

@@ -4,6 +4,7 @@ import { createRoot } from "react-dom/client";
 import { BrowserRouter, NavLink, Route, Routes } from "react-router-dom";
 import { api, type User } from "./api";
 import "./index.css";
+import Import from "./pages/Import";
 import Library from "./pages/Library";
 import Packs from "./pages/Packs";
 import Queue from "./pages/Queue";
@@ -52,7 +53,7 @@ function Shell({ user }: { user: User }) {
   const signOut = async () => { await api("/auth/logout", { method: "POST" }); client.clear(); client.invalidateQueries(); };
   const links = [
     ["/", "Library"], ["/requests", "Requests"], ["/queue", "Queue"],
-    ...(admin ? [["/packs", "Packs"], ["/settings", "Settings"]] : []),
+    ...(admin ? [["/packs", "Packs"], ["/import", "Import"], ["/settings", "Settings"]] : []),
   ];
   return (
     <UserContext.Provider value={user}>
@@ -84,6 +85,7 @@ function Shell({ user }: { user: User }) {
               <Route path="/requests" element={<Requests />} />
               <Route path="/queue" element={<Queue />} />
               {admin && <Route path="/packs" element={<Packs />} />}
+              {admin && <Route path="/import" element={<Import />} />}
               {admin && <Route path="/settings" element={<Settings />} />}
               <Route path="*" element={<p className="text-muted">Page not found.</p>} />
             </Routes>

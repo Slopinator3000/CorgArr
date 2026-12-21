@@ -192,5 +192,31 @@ class History(Base):
     message: Mapped[str] = mapped_column(Text)
 
 
+class Indexer(Base):
+    __tablename__ = "indexers"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(64))
+    kind: Mapped[str] = mapped_column(String(16))  # torznab | nyaa
+    url: Mapped[str] = mapped_column(String(512))
+    api_key: Mapped[str] = mapped_column(String(256), default="")
+    categories: Mapped[str] = mapped_column(String(128), default="")
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+
+
+class IndexerSeen(Base):
+    """Releases already loaded or tried, so an automatic search never loads one twice."""
+
+    __tablename__ = "indexer_seen"
+    guid: Mapped[str] = mapped_column(String(512), primary_key=True)
+
+
+class SeriesSearch(Base):
+    """When the indexers were last searched for a series."""
+
+    __tablename__ = "series_searches"
+    series_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    at: Mapped[datetime] = mapped_column(DateTime, default=now)
+
+
 def log(db, event: str, message: str) -> None:
     db.add(History(event=event, message=message))

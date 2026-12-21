@@ -7,14 +7,16 @@ EXTENSIONS = {".cbz", ".cbr", ".cb7", ".cbt", ".pdf", ".epub"}
 
 _BRACKETS = re.compile(r"[\(\[\{]([^\)\]\}]*)[\)\]\}]")
 _YEAR = re.compile(r"\b(19[3-9]\d|20\d\d)\b")
-_VOLUME = re.compile(r"\b(?:v|vol|vol\.|volume|book|tome)\s*\.?\s*(\d{1,3})\b", re.I)
+# "Book 2" and "Tome 3" mark a volume; "Comic Book 001" is issue 1 of a title ending in "Book".
+_VOLUME = re.compile(r"\b(?:(?:v|vol|vol\.|volume)\s*\.?\s*(\d{1,3})|(?:book|tome)\s+([1-9]\d?))\b", re.I)
 _CHAPTER = re.compile(r"\b(?:c|ch|ch\.|chap|chapter|issue|ep|episode)\s*\.?\s*(\d{1,4}(?:\.\d+)?)\b", re.I)
 _HASH = re.compile(r"#\s*(\d{1,4}(?:\.\d+)?)")
 _TRAILING = re.compile(r"(?:^|\s)(\d{1,4}(?:\.\d+)?)\s*$")
 _OF = re.compile(r"\s*\(?\bof\s+\d+\)?", re.I)
 
+# "Absolute" alone is not a format: DC's Absolute Batman, Absolute Power etc. are ordinary series.
 _FORMAT_WORDS = [
-    ("omnibus", re.compile(r"\b(omnibus|absolute|compendium|library edition)\b", re.I)),
+    ("omnibus", re.compile(r"\b(omnibus|absolute edition|compendium|library edition)\b", re.I)),
     ("hardcover", re.compile(r"\b(hc|hardcover|deluxe|ohc)\b", re.I)),
     ("tpb", re.compile(r"\b(tpb|trade paperback|collected edition|gn|graphic novel)\b", re.I)),
 ]
@@ -41,7 +43,7 @@ def _num(text: str) -> str:
 
 def normalize(title: str) -> str:
     """Comparison key for series titles."""
-    title = title.lower().replace("&", " and ")
+    title = title.lower().replace("&", " and ").replace("_", " ")
     title = re.sub(r"[^\w\s]", " ", title)
     title = re.sub(r"\b(the|a|an)\b", " ", title)
     return re.sub(r"\s+", " ", title).strip()
@@ -70,7 +72,7 @@ def parse(path: str) -> Parsed | None:
     volume = number = None
     cut = len(body)
     if m := _VOLUME.search(body):
-        volume = _num(m.group(1))
+        volume = _num(m.group(1) or m.group(2))
         cut = min(cut, m.start())
     # Blank the volume marker out, keeping offsets equal to those in body.
     rest = body[: m.start()] + " " * (m.end() - m.start()) + body[m.end():] if m else body

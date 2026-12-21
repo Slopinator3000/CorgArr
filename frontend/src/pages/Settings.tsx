@@ -13,6 +13,7 @@ const FIELDS: { key: string; label: string; hint?: string; secret?: boolean; tog
   { group: "Metadata", key: "metron_username", label: "Metron username" },
   { group: "Metadata", key: "metron_password", label: "Metron password", secret: true },
   { group: "Suwayomi", key: "suwayomi_url", label: "Server address", hint: "The built-in server is at http://127.0.0.1:4567." },
+  { group: "Library", key: "indexer_auto_search", label: "Search the indexers for packs when a monitored issue is in no loaded pack", toggle: true },
   { group: "Library", key: "auto_approve", label: "Approve user requests automatically", toggle: true },
   { group: "Library", key: "recycle_superseded", label: "Move single issues to .recycle when a collected edition replaces them", toggle: true },
 ];
@@ -122,6 +123,65 @@ function Profiles() {
   );
 }
 
+type IndexerRow = { id: number; name: string; kind: "torznab" | "nyaa"; url: string; api_key: string; categories: string; enabled: boolean };
+
+function Indexers() {
+  const blank = { name: "", kind: "torznab", url: "", api_key: "", categories: "7030", enabled: true };
+  const [form, setForm] = useState(blank);
+  const [tested, setTested] = useState<Record<number, string>>({});
+  const list = useQuery({ queryKey: ["indexers"], queryFn: () => api<IndexerRow[]>("/indexers") });
+  const add = useAction(() => post("/indexers", form).then(() => setForm(blank)), [["indexers"]]);
+  const remove = useAction((id: number) => api(`/indexers/${id}`, { method: "DELETE" }), [["indexers"]]);
+  const toggle = useAction((i: IndexerRow) => api(`/indexers/${i.id}`, { method: "PUT", body: { ...i, enabled: !i.enabled } }), [["indexers"]]);
+  const test = useAction((id: number) => post(`/indexers/${id}/test`)
+    .then((r) => setTested((t) => ({ ...t, [id]: (r as { result: string }).result })))
+    .catch((e: Error) => setTested((t) => ({ ...t, [id]: `Failed: ${e.message}` }))));
+  const nyaa = form.kind === "nyaa";
+  return (
+    <>
+      <h2>Indexers</h2>
+      <p className="mb-2 text-sm text-muted">
+        Jackett and Prowlarr indexers are added by their Torznab address and API key. A torrent found by an indexer is
+        loaded into qBittorrent as a pack with nothing downloading; CorgArr then turns on only the files it needs.
+      </p>
+      <ErrorNote error={list.error ?? add.error ?? remove.error ?? toggle.error} />
+      {list.data?.length === 0 && <Empty>No indexers yet.</Empty>}
+      <ul className="text-sm">
+        {list.data?.map((i) => (
+          <li key={i.id} className="flex flex-wrap items-center gap-2 border-t border-line py-1.5">
+            <span className="font-medium">{i.name}</span>
+            <Badge tone="muted">{i.kind === "nyaa" ? "nyaa RSS" : "Torznab"}</Badge>
+            <span className="min-w-0 flex-1 truncate text-muted">{i.url}</span>
+            {tested[i.id] && <span className={tested[i.id].startsWith("OK") ? "text-success" : "text-error"}>{tested[i.id]}</span>}
+            <label className="flex items-center gap-1"><input type="checkbox" checked={i.enabled} onChange={() => toggle.mutate(i)} /> On</label>
+            <Button disabled={test.isPending} onClick={() => test.mutate(i.id)}>Test</Button>
+            <Button tone="danger" onClick={() => remove.mutate(i.id)}>Remove</Button>
+          </li>
+        ))}
+      </ul>
+      <form className="mt-3 flex flex-wrap items-end gap-2" onSubmit={(e) => { e.preventDefault(); add.mutate(); }}>
+        <select value={form.kind} aria-label="Indexer type" onChange={(e) => setForm(e.target.value === "nyaa"
+          ? { ...blank, kind: "nyaa", name: "Nyaa", url: "https://nyaa.si", categories: "3_1" } : blank)}>
+          <option value="torznab">Torznab (Jackett, Prowlarr)</option>
+          <option value="nyaa">nyaa.si RSS</option>
+        </select>
+        <input className="w-32" placeholder="Name" value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} />
+        <input className="min-w-64 flex-1" value={form.url} onChange={(e) => setForm({ ...form, url: e.target.value })}
+          placeholder={nyaa ? "https://nyaa.si" : "Torznab address, e.g. http://192.168.1.71:9696/1"} />
+        {!nyaa && <input className="w-48" type="password" placeholder="API key" autoComplete="off" value={form.api_key}
+          onChange={(e) => setForm({ ...form, api_key: e.target.value })} />}
+        <input className="w-28" placeholder="Categories" value={form.categories} title={nyaa ? "3_1 is Literature, English-translated" : "7030 is Comics"}
+          onChange={(e) => setForm({ ...form, categories: e.target.value })} />
+        <Button disabled={!form.name || !form.url || add.isPending}>Add indexer</Button>
+      </form>
+      <p className="mt-1 text-xs text-muted">
+        {nyaa ? "Category 3_1 is Literature, English-translated. CorgArr reads the RSS feed itself; qBittorrent fetches the torrent."
+          : "Jackett: use “Copy Torznab Feed”. Prowlarr: http://host:9696/<indexer id>. Category 7030 is Comics; leave empty for all."}
+      </p>
+    </>
+  );
+}
+
 type Extension = { pkgName: string; name: string; lang: string; versionName: string; isInstalled: boolean; hasUpdate: boolean; isObsolete: boolean };
 
 function Extensions() {
@@ -227,6 +287,7 @@ export default function Settings() {
     <>
       <h1>Settings</h1>
       <General />
+      <Indexers />
       <Profiles />
       <Extensions />
       <Users />

@@ -5,12 +5,12 @@ from pathlib import Path
 
 from sqlalchemy.orm import Session
 
-from ..config import get_settings
+from ..config import flag, get_settings
 from ..db import SessionLocal
 from ..decision import engine
 from ..importer import pipeline
 from ..models import Edition, Grab, Issue, Series, log
-from ..sources import qbittorrent, suwayomi, torrent_packs
+from ..sources import indexers, qbittorrent, suwayomi, torrent_packs
 
 logger = logging.getLogger("corgarr.jobs")
 _lock = threading.Lock()  # jobs touch the same rows; run one at a time
@@ -37,6 +37,9 @@ def search_series(db: Session, settings: dict[str, str], series: Series, qb=None
         torrent_packs.grab(db, qb, series, cand)
     suwayomi.grab(db, sw, series, [c for c in picked if c.source == "suwayomi"])
     db.commit()
+    # plan() raised cov for everything it picked; what is still -1 has no known release.
+    if qb and flag(settings, "indexer_auto_search") and any(cov[i] == -1 for i in wanted):
+        indexers.auto_search(db, qb, settings["qbit_category"], series)
     return len(picked)
 
 

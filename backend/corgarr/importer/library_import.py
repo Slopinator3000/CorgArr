@@ -1,0 +1,175 @@
+"""Library Import: bring files that are already on disk under CorgArr's management.
+
+Unknown files are grouped by (folder, series name in the file names). Each group is one
+row to match against a metadata series. Importing a row moves its files into the
+standard layout and records them. Files that cannot be matched stay where they are.
+"""
+import re
+import shutil
+from collections import Counter
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from sqlalchemy.orm import Session
+
+from ..config import env
+from ..decision import engine
+from ..models import Edition, Issue, LibraryFile, Series, log, sort_key
+from ..parsing import filename, matcher
+from . import pipeline
+
+_YEAR = re.compile(r"\b(19[3-9]\d|20\d\d)\b")
+_BRACKETS = re.compile(r"[\(\[\{][^\)\]\}]*[\)\]\}]")
+
+
+@dataclass
+class Row:
+    folder: str  # relative to the library folder, "." for its root
+    key: str  # normalized series name found in the file names
+    title: str
+    kind: str
+    year: int | None = None
+    files: list[str] = field(default_factory=list)  # relative paths
+    series_id: int | None = None  # a library series with the same name, if any
+
+
+def _unknown_files(db: Session) -> list[Path]:
+    known = {row.path for row in db.query(LibraryFile.path)}
+    out = []
+    for path in sorted(env.library_dir.rglob("*")):
+        if ".recycle" in path.parts or path.suffix.lower() not in filename.EXTENSIONS:
+            continue
+        if path.is_file() and str(path) not in known:
+            out.append(path)
+    return out
+
+
+def _folder_title(folder: str) -> str:
+    name = Path(folder).name.replace("_", " ")
+    return re.sub(r"\s+", " ", _BRACKETS.sub(" ", name)).strip(" -.") or name
+
+
+def scan(db: Session) -> list[Row]:
+    rows: dict[tuple[str, str], Row] = {}
+    titles: dict[tuple[str, str], Counter] = {}
+    years: dict[tuple[str, str], list[int]] = {}
+    for path in _unknown_files(db):
+        rel = path.relative_to(env.library_dir)
+        folder = rel.parent.as_posix()
+        parsed = filename.parse(rel.as_posix())
+        title = parsed.series if parsed else _folder_title(folder)
+        ident = (folder, filename.normalize(title))
+        if ident not in rows:
+            kind = "manga" if rel.parts[0] == "manga" else "comic"
+            rows[ident] = Row(folder=folder, key=ident[1], title=title, kind=kind)
+            titles[ident], years[ident] = Counter(), []
+        rows[ident].files.append(rel.as_posix())
+        titles[ident][title] += 1
+        if parsed and parsed.year:
+            years[ident].append(parsed.year)
+    for ident, row in rows.items():
+        row.title = titles[ident].most_common(1)[0][0]
+        # A folder named "Duke (2023-)" states the series' first year; file years are cover dates.
+        in_folder = _YEAR.search(Path(row.folder).name)
+        row.year = int(in_folder.group(1)) if in_folder else (min(years[ident]) if years[ident] else None)
+        guess = matcher.find_series(db, filename.Parsed(row.title, None, None, row.year, "issue"))
+        row.series_id = guess.id if guess else None
+    return sorted(rows.values(), key=lambda r: (r.folder.lower(), r.title.lower()))
+
+
+def _row_files(db: Session, folder: str, key: str) -> list[Path]:
+    base = (env.library_dir / folder).resolve()
+    root = env.library_dir.resolve()
+    if base != root and root not in base.parents:
+        raise ValueError("Folder is outside the library")
+    out = []
+    for path in _unknown_files(db):
+        rel = path.relative_to(env.library_dir)
+        if rel.parent.as_posix() != folder:
+            continue
+        parsed = filename.parse(rel.as_posix())
+        title = parsed.series if parsed else _folder_title(folder)
+        if filename.normalize(title) == key:
+            out.append(path)
+    return out
+
+
+def _edition_for(db: Session, series: Series, parsed: filename.Parsed, stem: str, create: bool) -> Edition | None:
+    same_number = [e for e in series.editions if e.number == parsed.number]
+    for edition in same_number:
+        if edition.format == parsed.format:
+            return edition
+    if parsed.format == "volume" and len(same_number) == 1:
+        return same_number[0]
+    if not create:
+        return None
+    label = pipeline.FORMAT_LABEL.get(parsed.format, parsed.format)
+    title = f"{series.title} {label} {parsed.number}" if parsed.number else stem
+    edition = Edition(format=parsed.format, title=title, number=parsed.number)
+    series.editions.append(edition)
+    db.flush()
+    return edition
+
+
+def run(db: Session, series: Series, folder: str, key: str, dry_run: bool) -> dict:
+    """Move a row's files into the series' folder and record them. Returns what happened.
+
+    With dry_run nothing on disk or in the file table changes; the result is the plan.
+    """
+    moved, skipped = [], []
+    by_number = {i.number: i for i in series.issues}
+    by_sort = {i.sort: i for i in series.issues if i.sort is not None}
+    claimed: set[Path] = set()
+    sources = _row_files(db, folder, key)
+    for src in sources:
+        rel = src.relative_to(env.library_dir).as_posix()
+        parsed = filename.parse(rel)
+        issue = edition = None
+        if not parsed:
+            skipped.append({"file": rel, "reason": "File name could not be read"})
+            continue
+        if parsed.is_collected:
+            edition = _edition_for(db, series, parsed, src.stem, create=not dry_run)
+            fmt = parsed.format
+        else:
+            issue = by_number.get(parsed.number or "") or by_sort.get(sort_key(parsed.number))
+            fmt = "issue"
+            if not issue:
+                what = f"No issue {parsed.number} in the metadata" if parsed.number else "No issue number in the file name"
+                skipped.append({"file": rel, "reason": what})
+                continue
+        if edition or issue:
+            dest = pipeline.library_path(series, issue, edition, src.suffix)
+        else:  # dry run for an edition that the import would create
+            dest = pipeline.library_path(series, None, Edition(format=parsed.format, title=src.stem, number=parsed.number), src.suffix)
+        if dest != src and (dest.exists() or dest in claimed):
+            skipped.append({"file": rel, "reason": f"{dest.name} already exists"})
+            continue
+        claimed.add(dest)
+        moved.append({"file": rel, "to": dest.relative_to(env.library_dir).as_posix()})
+        if dry_run:
+            continue
+        if dest != src:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(src), str(dest))
+        db.add(LibraryFile(path=str(dest), issue_id=issue.id if issue else None,
+                           edition_id=edition.id if edition else None, format=fmt,
+                           source="import", size=dest.stat().st_size))
+    if not dry_run:
+        db.flush()
+        _remove_empty_dirs(env.library_dir / folder)
+        engine.refresh_requests(db, series)
+        log(db, "import", f"Library import: {len(moved)} file(s) into '{series.title}', {len(skipped)} left in place")
+        db.commit()
+    return {"series_id": series.id, "series": series.title, "moved": moved, "skipped": skipped}
+
+
+def _remove_empty_dirs(folder: Path) -> None:
+    root = env.library_dir.resolve()
+    current = folder.resolve()
+    while current != root and root in current.parents:
+        try:
+            current.rmdir()  # fails when not empty
+        except OSError:
+            return
+        current = current.parent

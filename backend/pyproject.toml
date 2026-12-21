@@ -12,6 +12,7 @@ dependencies = [
     "pyjwt>=2.8",
     "apscheduler>=3.10,<4",
     "python-multipart>=0.0.9",
+    "defusedxml>=0.7",
 ]
 
 [project.optional-dependencies]

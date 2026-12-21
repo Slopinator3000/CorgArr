@@ -1,0 +1,90 @@
+from corgarr.config import env
+from corgarr.decision import engine
+from corgarr.importer import library_import
+from corgarr.models import LibraryFile
+
+
+def _touch(rel: str):
+    path = env.library_dir / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"x")
+
+
+def _layout():
+    for n in (1, 2, 3):
+        _touch(f"Saga (2012-)/Saga {n:03d} (2012) (Digital).cbz")
+    _touch("Saga (2012-)/Saga 099 (2030).cbz")  # not in the metadata
+    _touch("Saga (2012-)/Saga v01 (2012) (Digital TPB).cbz")
+    _touch("Saga (2012-)/cover.jpg")
+    _touch("Mixed/Saga 004.cbz")
+    _touch("Mixed/Other Book 001.cbz")
+    _touch("G.I. Joe_ A Real American Hero (2024-)/G.I. Joe - A Real American Hero 301 (2024).cbz")
+
+
+def test_scan_groups_by_folder_and_series_name(db, saga):
+    _layout()
+    rows = {(r.folder, r.title): r for r in library_import.scan(db)}
+    assert set(rows) == {
+        ("Saga (2012-)", "Saga"), ("Mixed", "Saga"), ("Mixed", "Other Book"),
+        ("G.I. Joe_ A Real American Hero (2024-)", "G.I. Joe - A Real American Hero"),
+    }
+    main = rows[("Saga (2012-)", "Saga")]
+    assert len(main.files) == 5 and main.year == 2012 and main.series_id == saga.id
+    assert rows[("Mixed", "Other Book")].series_id is None
+    assert rows[("G.I. Joe_ A Real American Hero (2024-)", "G.I. Joe - A Real American Hero")].year == 2024
+
+
+def test_dry_run_changes_nothing(db, saga):
+    _layout()
+    plan = library_import.run(db, saga, "Saga (2012-)", "saga", dry_run=True)
+    assert len(plan["moved"]) == 4
+    assert plan["skipped"] == [{"file": "Saga (2012-)/Saga 099 (2030).cbz", "reason": "No issue 99 in the metadata"}]
+    assert (env.library_dir / "Saga (2012-)/Saga 001 (2012) (Digital).cbz").is_file()
+    assert db.query(LibraryFile).count() == 0
+    assert len(saga.editions) == 1
+
+
+def test_import_moves_renames_and_records(db, saga):
+    _layout()
+    done = library_import.run(db, saga, "Saga (2012-)", "saga", dry_run=False)
+    target = env.library_dir / "comics" / "Saga (2012)"
+    assert {m["to"] for m in done["moved"]} == {
+        "comics/Saga (2012)/Saga #001.cbz", "comics/Saga (2012)/Saga #002.cbz",
+        "comics/Saga (2012)/Saga #003.cbz", "comics/Saga (2012)/Saga v01 (TPB).cbz",
+    }
+    assert (target / "Saga #002.cbz").is_file() and (target / "Saga v01 (TPB).cbz").is_file()
+    # The unmatched file and the non-comic file stay, so the old folder stays too.
+    assert (env.library_dir / "Saga (2012-)/Saga 099 (2030).cbz").is_file()
+    assert (env.library_dir / "Saga (2012-)/cover.jpg").is_file()
+    cov = engine.coverage(db, saga)
+    assert [cov[i.id] for i in saga.issues[:7]] == [1, 1, 1, 1, 1, 1, -1]  # TPB holds 1-6
+    # Imported files are known now: only the leftover shows up in the next scan.
+    again = [r for r in library_import.scan(db) if r.folder == "Saga (2012-)"]
+    assert [len(r.files) for r in again] == [1]
+
+
+def test_import_removes_emptied_folder_and_keeps_others(db, saga):
+    _touch("Old Saga/Saga 005.cbz")
+    _touch("Mixed/Saga 004.cbz")
+    _touch("Mixed/Other Book 001.cbz")
+    library_import.run(db, saga, "Old Saga", "saga", dry_run=False)
+    library_import.run(db, saga, "Mixed", "saga", dry_run=False)
+    assert not (env.library_dir / "Old Saga").exists()
+    assert (env.library_dir / "Mixed/Other Book 001.cbz").is_file()
+    assert (env.library_dir / "comics/Saga (2012)/Saga #004.cbz").is_file()
+
+
+def test_existing_target_is_not_overwritten(db, saga):
+    _touch("A/Saga 001.cbz")
+    _touch("B/Saga 001 (2012).cbz")
+    library_import.run(db, saga, "A", "saga", dry_run=False)
+    second = library_import.run(db, saga, "B", "saga", dry_run=False)
+    assert second["moved"] == [] and second["skipped"][0]["reason"] == "Saga #001.cbz already exists"
+    assert (env.library_dir / "B/Saga 001 (2012).cbz").is_file()
+
+
+def test_folder_outside_library_is_refused(db, saga):
+    import pytest
+
+    with pytest.raises(ValueError):
+        library_import.run(db, saga, "../elsewhere", "saga", dry_run=True)

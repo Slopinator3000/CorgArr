@@ -23,10 +23,16 @@ CASES = [
     ("Saga v01 (2012) (Digital TPB).cbz", "Saga", "1", "tpb", 2012),
     ("Saga TPB 03 (2014).cbz", "Saga", "3", "tpb", 2014),
     ("Invincible Compendium 2 (2013).cbr", "Invincible", "2", "omnibus", 2013),
-    ("Absolute Sandman v2 (2007).cbz", "Sandman", "2", "omnibus", 2007),
+    ("Absolute Sandman v2 (2007).cbz", "Absolute Sandman", "2", "volume", 2007),
+    ("Sandman Absolute Edition v2 (2007).cbz", "Sandman", "2", "omnibus", 2007),
+    ("Absolute Batman 003 (2025) (Digital).cbz", "Absolute Batman", "3", "issue", 2025),
     ("Batman - The Long Halloween (TPB) (2011).cbz", "Batman - The Long Halloween", None, "tpb", 2011),
     ("Hellboy Omnibus v01 (2018) (digital).cbz", "Hellboy", "1", "omnibus", 2018),
     ("Planetary HC Vol 2 (2010).cbr", "Planetary", "2", "hardcover", 2010),
+    ("Other Book 001.cbz", "Other Book", "1", "issue", None),
+    ("Sandman Book 2 (2019).cbz", "Sandman", "2", "volume", 2019),
+    ("G.I. Joe - A Real American Hero 301 (2024).cbz", "G.I. Joe - A Real American Hero", "301", "issue", 2024),
+    ("Absolute Power_ Ground Zero 001 (2024).cbz", "Absolute Power Ground Zero", "1", "issue", 2024),
 ]
 
 

@@ -10,9 +10,11 @@ from ..db import get_db
 from ..decision import engine
 from ..jobs import tasks
 from ..metadata import base as metadata
-from ..models import (FORMATS, Edition, FormatProfile, Grab, History, Issue, LibraryFile, Request, Series, Torrent,
-                      TorrentFile, User, log)
-from ..sources import qbittorrent, suwayomi, torrent_packs
+from ..importer import library_import
+from ..models import (FORMATS, Edition, FormatProfile, Grab, History, Indexer, Issue, LibraryFile, Request, Series,
+                      Torrent, TorrentFile, User, log)
+from ..parsing.filename import normalize
+from ..sources import indexers, qbittorrent, suwayomi, torrent_packs
 
 router = APIRouter(prefix="/api")
 user_dep = Depends(auth.current_user)
@@ -627,6 +629,153 @@ def sw_sources(db: Session = Depends(get_db), _: User = admin_dep):
 @router.get("/suwayomi/search")
 def sw_search(source: str, q: str, db: Session = Depends(get_db), _: User = admin_dep):
     return _upstream(_sw(db).search, source, q)
+
+
+# Library import ----------------------------------------------------------------------
+@router.get("/import/folders")
+def import_folders(db: Session = Depends(get_db), _: User = admin_dep):
+    """Files in the library folder that CorgArr does not manage yet, grouped for matching."""
+    titles = {s.id: s.title for s in db.query(Series)}
+    return [{
+        "folder": r.folder, "key": r.key, "title": r.title, "kind": r.kind, "year": r.year,
+        "file_count": len(r.files), "sample": r.files[:3],
+        "series_id": r.series_id, "series": titles.get(r.series_id),
+    } for r in library_import.scan(db)]
+
+
+@router.get("/import/suggest")
+def import_suggest(title: str, kind: str = "comic", year: int | None = None,
+                   db: Session = Depends(get_db), _: User = admin_dep):
+    """Metadata matches for a folder, best first: same name, then closest first year."""
+    found = search(q=title, kind=kind, db=db)
+    want = normalize(title)
+
+    def score(r: dict) -> tuple:
+        same = normalize(r["title"]) == want
+        gap = abs((r["year"] or 0) - year) if year and r["year"] else 99
+        return (not same, gap)
+
+    found["results"].sort(key=score)
+    found["results"] = found["results"][:8]
+    return found
+
+
+class ImportBody(BaseModel):
+    folder: str
+    key: str
+    series_id: int | None = None
+    provider: str | None = None
+    provider_id: str | None = None
+    monitor: bool = False
+    dry_run: bool = True
+
+
+@router.post("/import")
+def import_row(body: ImportBody, db: Session = Depends(get_db), _: User = admin_dep):
+    """Move one folder's files into a series. dry_run returns the plan and moves nothing."""
+    if body.series_id:
+        series = _or_404(db.get(Series, body.series_id), "Series")
+    elif body.provider and body.provider_id:
+        series = _create_series(db, body.provider, body.provider_id, monitor=False)
+    else:
+        raise HTTPException(422, "Give series_id, or provider and provider_id")
+    try:
+        result = library_import.run(db, series, body.folder, body.key, body.dry_run)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc))
+    if not body.dry_run:
+        if body.monitor:
+            series.monitored = True
+            for issue in series.issues:
+                issue.monitored = True
+            db.commit()
+        tasks.library_changed()
+    return result
+
+
+# Indexers ----------------------------------------------------------------------------
+class IndexerBody(BaseModel):
+    name: str
+    kind: str  # torznab | nyaa
+    url: str
+    api_key: str = ""
+    categories: str = ""
+    enabled: bool = True
+
+
+def _indexer(i: Indexer) -> dict:
+    return {"id": i.id, "name": i.name, "kind": i.kind, "url": i.url, "api_key": MASK if i.api_key else "",
+            "categories": i.categories, "enabled": i.enabled}
+
+
+def _check_indexer(body: IndexerBody):
+    if body.kind not in ("torznab", "nyaa"):
+        raise HTTPException(422, "Kind must be torznab or nyaa")
+    if not body.url.startswith(("http://", "https://")):
+        raise HTTPException(422, "The address must start with http:// or https://")
+
+
+@router.get("/indexers")
+def list_indexers(db: Session = Depends(get_db), _: User = admin_dep):
+    return [_indexer(i) for i in db.query(Indexer).order_by(Indexer.id)]
+
+
+@router.post("/indexers")
+def create_indexer(body: IndexerBody, db: Session = Depends(get_db), _: User = admin_dep):
+    _check_indexer(body)
+    indexer = Indexer(**body.model_dump())
+    db.add(indexer)
+    db.commit()
+    return _indexer(indexer)
+
+
+@router.put("/indexers/{indexer_id}")
+def update_indexer(indexer_id: int, body: IndexerBody, db: Session = Depends(get_db), _: User = admin_dep):
+    _check_indexer(body)
+    indexer = _or_404(db.get(Indexer, indexer_id), "Indexer")
+    values = body.model_dump()
+    if values["api_key"] == MASK:
+        values.pop("api_key")
+    for key, value in values.items():
+        setattr(indexer, key, value)
+    db.commit()
+    return _indexer(indexer)
+
+
+@router.delete("/indexers/{indexer_id}")
+def delete_indexer(indexer_id: int, db: Session = Depends(get_db), _: User = admin_dep):
+    db.delete(_or_404(db.get(Indexer, indexer_id), "Indexer"))
+    db.commit()
+    return {"ok": True}
+
+
+@router.post("/indexers/{indexer_id}/test")
+def test_indexer(indexer_id: int, db: Session = Depends(get_db), _: User = admin_dep):
+    indexer = _or_404(db.get(Indexer, indexer_id), "Indexer")
+    found = _upstream(indexers.search_one, indexer, "batman" if indexer.kind == "torznab" else "manga")
+    return {"result": f"OK, {len(found)} result(s) for a test search"}
+
+
+@router.get("/indexers/search")
+def search_indexers(q: str, db: Session = Depends(get_db), _: User = admin_dep):
+    found, errors = indexers.search(db, q)
+    loaded = {t.infohash for t in db.query(Torrent)}
+    return {"results": [indexers.release_dict(r) | {"loaded": r.infohash in loaded} for r in found[:150]], "errors": errors}
+
+
+class LoadBody(BaseModel):
+    indexer_id: int
+    guid: str
+
+
+@router.post("/indexers/load")
+def load_release(body: LoadBody, db: Session = Depends(get_db), _: User = admin_dep):
+    """Load a release from the last search into qBittorrent as a pack."""
+    release = indexers.recent(body.indexer_id, body.guid)
+    if not release:
+        raise HTTPException(404, "Search again: this result is no longer cached")
+    torrent = _upstream(indexers.load, db, _qbit(db), get_settings(db)["qbit_category"], release)
+    return _pack(db, torrent)
 
 
 # Queue, history, tasks -----------------------------------------------------------------

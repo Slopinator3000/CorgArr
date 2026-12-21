@@ -44,6 +44,8 @@ DEFAULTS: dict[str, str] = {
     "qbit_path_map": "",
     # Suwayomi runs headless inside this container by default.
     "suwayomi_url": "http://127.0.0.1:4567",
+    # Search the indexers for packs when a monitored issue is in no loaded pack.
+    "indexer_auto_search": "true",
     "auto_approve": "false",
     "recycle_superseded": "true",
 }

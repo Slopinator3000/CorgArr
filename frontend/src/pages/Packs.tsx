@@ -93,6 +93,57 @@ function Files({ pack }: { pack: Pack }) {
   );
 }
 
+type Release = { indexer_id: number; indexer: string; guid: string; title: string; size: number; seeders: number | null; loaded: boolean };
+
+function IndexerSearch() {
+  const [text, setText] = useState("");
+  const [query, setQuery] = useState<string | null>(null);
+  const [loadedNow, setLoadedNow] = useState<string[]>([]);
+  const found = useQuery({
+    queryKey: ["indexer-search", query],
+    queryFn: () => api<{ results: Release[]; errors: string[] }>(`/indexers/search?q=${encodeURIComponent(query!)}`),
+    enabled: !!query, staleTime: Infinity, retry: false,
+  });
+  const load = useAction((r: Release) => api("/indexers/load", { body: { indexer_id: r.indexer_id, guid: r.guid } })
+    .then(() => setLoadedNow((l) => [...l, r.guid])), [["packs"]]);
+  return (
+    <>
+      <h2>Search indexers</h2>
+      <form className="flex gap-2" onSubmit={(e) => { e.preventDefault(); if (text.trim()) setQuery(text.trim()); }}>
+        <input className="flex-1" placeholder="Search Jackett, Prowlarr and nyaa for a pack" value={text} onChange={(e) => setText(e.target.value)} />
+        <Button disabled={!text.trim() || found.isFetching}>{found.isFetching ? "Searching…" : "Search"}</Button>
+      </form>
+      <ErrorNote error={found.error ?? load.error} />
+      {found.data?.errors.map((e) => <ErrorNote key={e} error={new Error(e)} />)}
+      {found.data && !found.isFetching && found.data.results.length === 0 && found.data.errors.length === 0 && (
+        <p className="mt-2 text-sm text-muted">No results for “{query}”. Indexers are added under Settings.</p>
+      )}
+      {!!found.data?.results.length && (
+        <div className="mt-2 max-h-96 overflow-y-auto">
+          <table className="w-full">
+            <thead><tr><th>Release</th><th>Indexer</th><th>Size</th><th>Seeders</th><th /></tr></thead>
+            <tbody>
+              {found.data.results.map((r) => (
+                <tr key={`${r.indexer_id}|${r.guid}`}>
+                  <td className="break-all">{r.title}</td>
+                  <td className="text-muted">{r.indexer}</td>
+                  <td className="whitespace-nowrap text-muted">{r.size ? bytes(r.size) : ""}</td>
+                  <td className={r.seeders === 0 ? "text-error" : "text-muted"}>{r.seeders ?? ""}</td>
+                  <td className="text-right">
+                    {r.loaded || loadedNow.includes(r.guid)
+                      ? <Badge tone="good">Loaded</Badge>
+                      : <Button disabled={load.isPending} onClick={() => load.mutate(r)}>Load pack</Button>}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </>
+  );
+}
+
 export default function Packs() {
   const [magnet, setMagnet] = useState("");
   const [open, setOpen] = useState<number | null>(null);
@@ -130,6 +181,8 @@ export default function Packs() {
         <Button tone="primary" disabled={add.isPending}>{add.isPending ? "Loading…" : "Load pack"}</Button>
       </form>
       <ErrorNote error={add.error ?? packs.error ?? remove.error} />
+
+      <IndexerSearch />
 
       <h2>Loaded packs</h2>
       {packs.data?.length === 0 && <Empty>No packs loaded. Add a magnet link or a .torrent file above.</Empty>}
