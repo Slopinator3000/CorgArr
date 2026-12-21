@@ -11,6 +11,8 @@ from sqlalchemy.orm import Session
 from ..config import env, flag
 from ..decision import engine
 from ..models import Edition, Issue, LibraryFile, Series, log
+from ..parsing import filename
+from . import convert
 
 FORMAT_LABEL = {"tpb": "TPB", "volume": "Vol", "hardcover": "HC", "omnibus": "Omnibus"}
 
@@ -39,7 +41,8 @@ def library_path(series: Series, issue: Issue | None, edition: Edition | None, e
         name = f"{title} c{_pad(issue.number, 3)}"
     else:
         name = f"{title} #{_pad(issue.number, 3)}"
-    return root / f"{name}{ext.lower()}"
+    ext = ext.lower()
+    return root / f"{name}{filename.COMIC_EXTENSION.get(ext, ext)}"
 
 
 def comicinfo_xml(series: Series, issue: Issue | None, edition: Edition | None) -> str:
@@ -106,7 +109,19 @@ def import_file(db: Session, settings: dict[str, str], src: Path, series: Series
     """
     if not src.is_file():
         raise FileNotFoundError(f"{src} not found. Check the qBittorrent path mapping in Settings.")
-    dest = library_path(series, issue, edition, src.suffix)
+    zipped = convert.is_archive(src) and convert.is_zip(src)
+    if flag(settings, "convert_to_cbz") and convert.is_archive(src) and not zipped:
+        # Build a CBZ in the library; the download stays as it is and keeps seeding.
+        dest = library_path(series, issue, edition, ".cbz")
+        if dest.exists():
+            dest.unlink()
+        try:
+            convert.to_cbz(src, dest)
+            return register(db, settings, series, issue, edition, dest, fmt, source, write_comicinfo=True)
+        except convert.ConvertError as exc:
+            log(db, "error", f"Kept {src.name} in its own format: {exc}")
+    # A ZIP under any name is already CBZ content.
+    dest = library_path(series, issue, edition, ".cbz" if zipped else src.suffix)
     linked = _place(src, dest)
     return register(db, settings, series, issue, edition, dest, fmt, source, write_comicinfo=not linked)
 

@@ -15,6 +15,7 @@ const FIELDS: { key: string; label: string; hint?: string; secret?: boolean; tog
   { group: "Suwayomi", key: "suwayomi_url", label: "Server address", hint: "The built-in server is at http://127.0.0.1:4567." },
   { group: "Library", key: "indexer_auto_search", label: "Search the indexers for packs when a monitored issue is in no loaded pack", toggle: true },
   { group: "Library", key: "auto_approve", label: "Approve user requests automatically", toggle: true },
+  { group: "Library", key: "convert_to_cbz", label: "Convert CBR, CB7, CBT, RAR, 7z and ZIP files to verified CBZ when they enter the library", toggle: true },
   { group: "Library", key: "recycle_superseded", label: "Move single issues to .recycle when a collected edition replaces them", toggle: true },
 ];
 

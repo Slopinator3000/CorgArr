@@ -12,7 +12,7 @@ RUN npm run build
 FROM ghcr.io/suwayomi/suwayomi-server:stable
 USER root
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends python3 python3-venv \
+    && apt-get install -y --no-install-recommends python3 python3-venv libarchive-tools unar \
     && rm -rf /var/lib/apt/lists/* \
     && python3 -m venv /opt/venv
 COPY backend/pyproject.toml /app/backend/pyproject.toml

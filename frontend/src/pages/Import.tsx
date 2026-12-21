@@ -10,8 +10,10 @@ type Row = {
 };
 type Result = {
   series_id: number; series: string;
-  moved: { file: string; to: string }[]; skipped: { file: string; reason: string }[];
+  moved: { file: string; to: string; converted?: boolean }[]; skipped: { file: string; reason: string }[];
 };
+
+type Scan = { rows: Row[]; skipped: { unreadable: { folder: string; error: string }[]; other_files: Record<string, number> } };
 
 function FileList({ result, done }: { result: Result; done: boolean }) {
   return (
@@ -24,6 +26,7 @@ function FileList({ result, done }: { result: Result; done: boolean }) {
         {result.moved.map((m) => (
           <li key={m.file} className="break-all border-t border-line py-1">
             <span className="text-muted">{m.file}</span> → {m.to}
+            {m.converted && <span className="text-queue"> ({done ? "converted to CBZ, verified" : "will be converted to CBZ"})</span>}
           </li>
         ))}
         {result.skipped.map((s) => (
@@ -125,7 +128,10 @@ export default function Import() {
   const [monitor, setMonitor] = useState(false);
   const [allowed, setAllowed] = useState(0);  // rows that may search automatically, one at a time
   const library = useQuery({ queryKey: ["series"], queryFn: () => api<SeriesSummary[]>("/series") });
-  const rows = useQuery({ queryKey: ["import-folders"], queryFn: () => api<Row[]>("/import/folders"), staleTime: Infinity });
+  const scan = useQuery({ queryKey: ["import-folders"], queryFn: () => api<Scan>("/import/folders"), staleTime: Infinity });
+  const rows = { ...scan, data: scan.data?.rows };
+  const skipped = scan.data?.skipped;
+  const others = Object.entries(skipped?.other_files ?? {});
   return (
     <>
       <div className="flex items-center gap-2">
@@ -142,7 +148,21 @@ export default function Import() {
         Monitor imported series, so missing issues are searched for
       </label>
       <ErrorNote error={rows.error} />
-      {rows.data?.length === 0 && <div className="mt-4"><Empty>Every comic file in the library folder is already managed.</Empty></div>}
+      {!!skipped?.unreadable.length && (
+        <div className="mt-3 rounded border border-error-fill bg-error-fill/15 px-3 py-2 text-sm text-error">
+          <p>{skipped.unreadable.length} folder(s) could not be read, so their files are not listed. The app runs as user 1000 (PUID); it needs read access.</p>
+          <ul className="mt-1 max-h-40 overflow-y-auto text-xs">
+            {skipped.unreadable.map((u) => <li key={u.folder} className="break-all">{u.folder}: {u.error}</li>)}
+          </ul>
+        </div>
+      )}
+      {others.length > 0 && (
+        <p className="mt-3 text-sm text-muted">
+          Not comic archives, so not listed: {others.map(([ext, n]) => `${n} ${ext}`).join(", ")}.
+          Folders of loose page images need packing into .cbz first.
+        </p>
+      )}
+      {rows.data?.length === 0 && <div className="mt-4"><Empty>No comic archives are waiting for import.</Empty></div>}
       <div className="mt-4 divide-y divide-line rounded border border-line empty:hidden">
         {rows.data?.map((row, index) => (
           <ImportRow key={`${row.folder_id}|${row.key}`} row={row} monitor={monitor} search={index < allowed} library={library.data ?? []}

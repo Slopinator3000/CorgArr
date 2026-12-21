@@ -3,7 +3,9 @@ import re
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 
-EXTENSIONS = {".cbz", ".cbr", ".cb7", ".cbt", ".pdf", ".epub"}
+EXTENSIONS = {".cbz", ".cbr", ".cb7", ".cbt", ".pdf", ".epub", ".zip", ".rar", ".7z"}
+# Plain archives are comic archives under another name; they get the comic extension in the library.
+COMIC_EXTENSION = {".zip": ".cbz", ".rar": ".cbr", ".7z": ".cb7"}
 
 _BRACKETS = re.compile(r"[\(\[\{]([^\)\]\}]*)[\)\]\}]")
 _YEAR = re.compile(r"\b(19[3-9]\d|20\d\d)\b")

@@ -636,12 +636,12 @@ def sw_search(source: str, q: str, db: Session = Depends(get_db), _: User = admi
 def import_folders(db: Session = Depends(get_db), _: User = admin_dep):
     """Files in the library folder that CorgArr does not manage yet, grouped for matching."""
     titles = {s.id: s.title for s in db.query(Series)}
-    return [{
+    return {"skipped": library_import.skipped_report(db), "rows": [{
         "folder_id": library_import.folder_id(r.folder), "folder": library_import.display(r.folder),
         "key": r.key, "title": r.title, "kind": r.kind, "year": r.year,
         "file_count": len(r.files), "sample": [library_import.display(f) for f in r.files[:3]],
         "series_id": r.series_id, "series": titles.get(r.series_id),
-    } for r in library_import.scan(db)]
+    } for r in library_import.scan(db)]}
 
 
 @router.get("/import/suggest")
@@ -685,7 +685,8 @@ def import_row(body: ImportBody, db: Session = Depends(get_db), _: User = admin_
         raise HTTPException(422, "Give series_id, or provider and provider_id")
     try:
         folder = library_import.folder_from_id(body.folder_id)
-        result = library_import.run(db, series, folder, body.key, body.dry_run)
+        to_cbz = flag(get_settings(db), "convert_to_cbz")
+        result = library_import.run(db, series, folder, body.key, body.dry_run, to_cbz)
     except ValueError as exc:
         raise HTTPException(422, str(exc))
     if not body.dry_run:

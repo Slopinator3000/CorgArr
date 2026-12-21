@@ -5,9 +5,35 @@ from corgarr.models import LibraryFile
 
 
 def _touch(rel: str):
+    """A stand-in file: a real (tiny) ZIP for .cbz and .zip, one byte for anything else."""
     path = env.library_dir / rel
+    if path.suffix in (".cbz", ".zip"):
+        return _zip(rel)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(b"x")
+
+
+def _zip(rel: str, pages=("p1.jpg", "p2.jpg")):
+    import zipfile
+
+    path = env.library_dir / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(path, "w") as z:
+        for name in pages:
+            z.writestr(name, b"image-bytes")
+
+
+def _tar(rel: str, pages=("p2.jpg", "p1.jpg", "Thumbs.db")):
+    import io
+    import tarfile
+
+    path = env.library_dir / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(path, "w") as t:
+        for name in pages:
+            info = tarfile.TarInfo(name)
+            info.size = 11
+            t.addfile(info, io.BytesIO(b"image-bytes"))
 
 
 def _layout():
@@ -129,3 +155,52 @@ def test_annual_goes_to_one_issue_series_and_plain_file_beats_variant(db, saga):
     _touch("Saga (2012-)/#1 Foil Variant.cbz")
     later = library_import.run(db, saga, "Saga (2012-)", rows["Saga"].key, dry_run=False)
     assert [m["to"] for m in later["moved"]] == ["comics/Saga (2012)/Saga #001 (Foil Variant).cbz"]
+
+
+def test_report_says_what_is_not_listed_and_plain_archives_import(db, saga):
+    _zip("Saga (2012-)/Saga 001.zip")
+    _zip("Saga (2012-)/Saga 002.cbr")  # a ZIP wearing a .cbr name: renamed, not converted
+    _touch("Scans/Saga 003/page01.jpg")
+    _touch("Scans/Saga 003/page02.jpg")
+    _touch("Scans/notes.txt")
+    report = library_import.skipped_report(db)
+    assert report == {"unreadable": [], "other_files": {".jpg": 2, ".txt": 1}}
+    (row,) = library_import.scan(db)
+    done = library_import.run(db, saga, row.folder, row.key, dry_run=False)
+    assert sorted(m["to"] for m in done["moved"]) == ["comics/Saga (2012)/Saga #001.cbz", "comics/Saga (2012)/Saga #002.cbz"]
+    assert not any(m["converted"] for m in done["moved"])
+
+
+def test_conversion_to_cbz_is_verified_and_failures_keep_the_original(db, saga):
+    import zipfile
+
+    import pytest
+
+    from corgarr.importer import convert
+
+    if not convert._tools():
+        pytest.skip("no extraction tool on this machine")
+    _tar("Saga (2012-)/Saga 001.cbt")
+    _touch("Saga (2012-)/Saga 002.cbr")  # one byte: not an archive at all
+    _tar("Saga (2012-)/Saga 003.cbt", pages=("readme.txt",))  # extracts, but holds no pages
+    (row,) = library_import.scan(db)
+
+    plan = library_import.run(db, saga, row.folder, row.key, dry_run=True)
+    assert all(m["converted"] and m["to"].endswith(".cbz") for m in plan["moved"]) and len(plan["moved"]) == 3
+
+    done = library_import.run(db, saga, row.folder, row.key, dry_run=False)
+    assert [(m["to"], m["converted"]) for m in done["moved"]] == [("comics/Saga (2012)/Saga #001.cbz", True)]
+    new = env.library_dir / "comics/Saga (2012)/Saga #001.cbz"
+    with zipfile.ZipFile(new) as z:
+        assert z.namelist() == ["p1.jpg", "p2.jpg"] and z.testzip() is None  # junk dropped, pages in order
+    assert not (env.library_dir / "Saga (2012-)/Saga 001.cbt").exists()
+
+    reasons = {s["file"]: s["reason"] for s in done["skipped"]}
+    assert set(reasons) == {"Saga (2012-)/Saga 002.cbr", "Saga (2012-)/Saga 003.cbt"}
+    assert "no page images" in reasons["Saga (2012-)/Saga 003.cbt"]
+    # Failed files are untouched and nothing half-written is left behind.
+    assert (env.library_dir / "Saga (2012-)/Saga 002.cbr").read_bytes() == b"x"
+    assert (env.library_dir / "Saga (2012-)/Saga 003.cbt").is_file()
+    assert sorted(p.name for p in new.parent.iterdir()) == ["Saga #001.cbz"]
+    cov = __import__("corgarr.decision.engine", fromlist=["x"]).coverage(db, saga)
+    assert [cov[i.id] for i in saga.issues[:3]] == [0, -1, -1]

@@ -18,7 +18,7 @@ from ..config import env
 from ..decision import engine
 from ..models import Edition, Issue, LibraryFile, Series, log, sort_key
 from ..parsing import filename, matcher
-from . import pipeline
+from . import convert, pipeline
 
 _YEAR = re.compile(r"\b(19[3-9]\d|20\d\d)\b")
 _BRACKETS = re.compile(r"[\(\[\{][^\)\]\}]*[\)\]\}]")
@@ -62,15 +62,40 @@ class Row:
     series_id: int | None = None  # a library series with the same name, if any
 
 
-def _unknown_files(db: Session) -> list[Path]:
+def _walk(db: Session) -> tuple[list[Path], list[dict], Counter]:
+    """Walk the library folder.
+
+    Returns (comic files not managed yet, folders that could not be read, other file types
+    by extension). The last two explain why a folder does not show up for import.
+    """
     known = {row.path for row in db.query(LibraryFile.path)}
-    out = []
-    for path in sorted(env.library_dir.rglob("*")):
-        if ".recycle" in path.parts or path.suffix.lower() not in filename.EXTENSIONS:
-            continue
-        if path.is_file() and str(path) not in known:
-            out.append(path)
-    return out
+    files, unreadable, others = [], [], Counter()
+
+    def failed(error: OSError) -> None:
+        folder = display(os.path.relpath(error.filename or "?", env.library_dir).replace(os.sep, "/"))
+        unreadable.append({"folder": folder, "error": error.strerror or type(error).__name__})
+
+    for current, dirs, names in os.walk(env.library_dir, onerror=failed):
+        dirs[:] = sorted(d for d in dirs if d != ".recycle")
+        for name in sorted(names):
+            path = Path(current) / name
+            if str(path) in known:
+                continue
+            suffix = path.suffix.lower()
+            if suffix in filename.EXTENSIONS:
+                files.append(path)
+            else:
+                others[display(suffix) or "(no extension)"] += 1
+    return files, unreadable, others
+
+
+def _unknown_files(db: Session) -> list[Path]:
+    return _walk(db)[0]
+
+
+def skipped_report(db: Session) -> dict:
+    _, unreadable, others = _walk(db)
+    return {"unreadable": unreadable[:50], "other_files": dict(others.most_common(8))}
 
 
 def _folder_title(folder: str) -> str:
@@ -140,7 +165,7 @@ def _edition_for(db: Session, series: Series, parsed: filename.Parsed, stem: str
     return edition
 
 
-def run(db: Session, series: Series, folder: str, key: str, dry_run: bool) -> dict:
+def run(db: Session, series: Series, folder: str, key: str, dry_run: bool, to_cbz: bool = True) -> dict:
     """Move a row's files into the series' folder and record them. Returns what happened.
 
     With dry_run nothing on disk or in the file table changes; the result is the plan.
@@ -170,10 +195,14 @@ def run(db: Session, series: Series, folder: str, key: str, dry_run: bool) -> di
                 what = f"No issue {parsed.number} in the metadata" if parsed.number else "No issue number in the file name"
                 skipped.append({"file": rel, "reason": what})
                 continue
+        # Archives become CBZ: a ZIP under any name is renamed, anything else is converted.
+        zipped = convert.is_archive(src) and convert.is_zip(src)
+        converting = to_cbz and convert.is_archive(src) and not zipped
+        suffix = ".cbz" if zipped or converting else src.suffix
         if edition or issue:
-            dest = pipeline.library_path(series, issue, edition, src.suffix)
+            dest = pipeline.library_path(series, issue, edition, suffix)
         else:  # dry run for an edition that the import would create
-            dest = pipeline.library_path(series, None, Edition(format=parsed.format, title=src.stem, number=parsed.number), src.suffix)
+            dest = pipeline.library_path(series, None, Edition(format=parsed.format, title=src.stem, number=parsed.number), suffix)
         if dest != src and (dest.exists() or dest in claimed) and parsed.extra:
             # A variant of an issue that already has a file: keep it beside the main one.
             dest = dest.with_name(f"{dest.stem} ({pipeline._safe(parsed.extra)}){dest.suffix}")
@@ -181,12 +210,22 @@ def run(db: Session, series: Series, folder: str, key: str, dry_run: bool) -> di
             skipped.append({"file": rel, "reason": f"{dest.name} already exists"})
             continue
         claimed.add(dest)
-        moved.append({"file": rel, "to": dest.relative_to(env.library_dir).as_posix()})
+        entry = {"file": rel, "to": dest.relative_to(env.library_dir).as_posix(), "converted": converting}
         if dry_run:
+            moved.append(entry)
             continue
-        if dest != src:
+        if converting:
+            try:
+                convert.to_cbz(src, dest)
+            except convert.ConvertError as exc:
+                claimed.discard(dest)
+                skipped.append({"file": rel, "reason": f"Not converted, left as it is: {exc}"})
+                continue
+            src.unlink()  # only after the new CBZ passed its check
+        elif dest != src:
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(str(src), str(dest))
+        moved.append(entry)
         db.add(LibraryFile(path=str(dest), issue_id=issue.id if issue else None,
                            edition_id=edition.id if edition else None, format=fmt,
                            source="import", size=dest.stat().st_size))
