@@ -94,6 +94,9 @@ function EditionRow({ edition, series, admin }: { edition: Edition; series: Seri
     body: { format: edition.format, title: edition.title, number: edition.number, first_issue: Number(first), last_issue: Number(last) },
   }), keys);
   const remove = useAction(() => api(`/editions/${edition.id}`, { method: "DELETE" }), keys);
+  // A single issue that was filed as a collected edition by mistake can be put right in one step.
+  const toIssue = useAction(() => post(`/editions/${edition.id}/to-issue`), [...keys, ["series"]]);
+  const isIssue = !!edition.number && series.issues.some((i) => Number(i.number) === Number(edition.number));
   const request = useAction(() => post("/requests", { series_id: series.id, edition_id: edition.id }), [...keys, ["requests"]]);
   return (
     <tr>
@@ -109,11 +112,15 @@ function EditionRow({ edition, series, admin }: { edition: Edition; series: Seri
           </span>
         ) : inside.length ? `${inside[0].number} to ${inside[inside.length - 1].number}` : ""}
         {inside.length === 0 && <span className="ml-1 text-xs text-warning">Contents not set: cannot be used as an upgrade</span>}
-        <ErrorNote error={save.error ?? remove.error ?? request.error} />
+        <ErrorNote error={save.error ?? remove.error ?? request.error ?? toIssue.error} />
       </td>
       <td>{edition.have ? <Badge tone="good">On disk</Badge> : <Badge tone="muted">Missing</Badge>}</td>
       <td className="text-right">
         {!edition.have && inside.length > 0 && <Button onClick={() => request.mutate()}>Request</Button>}{" "}
+        {admin && edition.have && isIssue && (
+          <Button disabled={toIssue.isPending} title="The file is renamed to the issue's name and this edition is removed"
+            onClick={() => toIssue.mutate()}>It is issue {edition.number}</Button>
+        )}{" "}
         {admin && !edition.have && <Button tone="danger" onClick={() => remove.mutate()}>Delete</Button>}
       </td>
     </tr>

@@ -96,3 +96,29 @@ def test_discover_shows_sections_and_request_status(client, monkeypatch):
     item = client.get("/api/discover").json()["sections"][0]["items"][0]
     assert item["status"] == "pending" and item["series_id"]
     assert client.get("/api/search", params={"q": "saga"}).json()["results"][0]["status"] == "pending"
+
+
+def test_edition_filed_by_mistake_becomes_an_issue(client, db):
+    from pathlib import Path
+
+    from corgarr.config import env
+    from corgarr.models import Edition, LibraryFile, Series
+
+    _admin(client)
+    detail = client.post("/api/series", json={"provider": "fake", "provider_id": "7"}).json()
+    series = db.get(Series, detail["id"])
+    wrong = Edition(format="hardcover", title="Saga HC 2", number="2")
+    series.editions.append(wrong)
+    db.flush()
+    path = env.library_dir / "comics" / "Saga (2012)" / "Saga v02 (HC).cbz"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"x")
+    db.add(LibraryFile(path=str(path), edition_id=wrong.id, format="hardcover", source="import", size=1))
+    db.commit()
+
+    after = client.post(f"/api/editions/{wrong.id}/to-issue").json()
+    assert [e["title"] for e in after["editions"]] == ["Saga Vol. 1"]
+    assert {i["number"]: i["have"] for i in after["issues"]}["2"] == "issue"
+    assert not path.exists() and (path.parent / "Saga #002.cbz").is_file()
+    db.expire_all()
+    assert Path(db.query(LibraryFile).one().path).name == "Saga #002.cbz"

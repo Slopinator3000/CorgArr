@@ -450,6 +450,51 @@ def update_edition(edition_id: int, body: EditionBody, db: Session = Depends(get
     return _series_detail(db, edition.series)
 
 
+@router.post("/editions/{edition_id}/to-issue")
+def edition_to_issue(edition_id: int, db: Session = Depends(get_db), _: User = admin_dep):
+    """Repair a file that was filed as a collected edition but is a single issue.
+
+    The edition's file becomes the issue with the edition's number: it is renamed to the
+    issue's name and the edition is removed.
+    """
+    import shutil
+    from pathlib import Path
+
+    from ..importer import pipeline
+    from ..models import sort_key
+
+    edition = _or_404(db.get(Edition, edition_id), "Edition")
+    series = edition.series
+    target = sort_key(edition.number)
+    issue = next((i for i in series.issues
+                  if i.number == edition.number or (target is not None and i.sort == target)), None)
+    if not issue:
+        raise HTTPException(422, f"This series has no issue {edition.number or '(no number)'}")
+    files = db.query(LibraryFile).filter_by(edition_id=edition.id, recycled=False).all()
+    moves = []
+    for f in files:
+        src = Path(f.path)
+        dest = pipeline.library_path(series, issue, None, src.suffix)
+        if dest != src and dest.exists():
+            raise HTTPException(409, f"{dest.name} already exists")
+        moves.append((f, src, dest))
+    for f, src, dest in moves:
+        if src.exists() and dest != src:
+            shutil.move(str(src), str(dest))
+        f.path, f.issue_id, f.edition_id, f.format = str(dest), issue.id, None, "issue"
+    db.flush()  # the files belong to the issue before anything of the edition's is cleared
+    db.query(TorrentFile).filter_by(edition_id=edition.id).update({"edition_id": None, "manual": False})
+    db.query(Grab).filter_by(edition_id=edition.id).delete()
+    db.query(Request).filter_by(edition_id=edition.id).delete()
+    db.query(LibraryFile).filter_by(edition_id=edition.id, recycled=True).delete()
+    series.editions.remove(edition)
+    log(db, "import", f"'{edition.title}' is now issue {issue.number} of '{series.title}'")
+    db.flush()
+    engine.refresh_requests(db, series)
+    db.commit()
+    return _series_detail(db, series)
+
+
 @router.delete("/editions/{edition_id}")
 def delete_edition(edition_id: int, db: Session = Depends(get_db), _: User = admin_dep):
     edition = _or_404(db.get(Edition, edition_id), "Edition")
