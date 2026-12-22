@@ -68,6 +68,9 @@ class FakeQBit:
     def files(self, infohash):
         return [dict(r) for r in self.rows] if self.added else []
 
+    def hashes(self):
+        return {"*"} if self.added else set()
+
     def info(self, infohash):
         return {"name": "Test Pack", "save_path": self.save_path}
 

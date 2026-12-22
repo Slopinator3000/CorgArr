@@ -1,7 +1,8 @@
 import { useQuery } from "@tanstack/react-query";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
+import { Link, useLocation } from "react-router-dom";
 import { api, FORMAT_LABEL, type Profile, type User } from "../api";
-import { Badge, Button, Empty, ErrorNote, post, useAction } from "../ui";
+import { Badge, Button, Empty, ErrorNote, Loading, post, useAction, useUnsaved } from "../ui";
 import type { Source } from "./SuwayomiTab";
 
 const FIELDS: { key: string; label: string; hint?: string; secret?: boolean; toggle?: boolean; group: string }[] = [
@@ -9,7 +10,7 @@ const FIELDS: { key: string; label: string; hint?: string; secret?: boolean; tog
   { group: "qBittorrent", key: "qbit_username", label: "Username" },
   { group: "qBittorrent", key: "qbit_password", label: "Password", secret: true },
   { group: "qBittorrent", key: "qbit_category", label: "Category for packs" },
-  { group: "qBittorrent", key: "qbit_path_map", label: "Path mapping", hint: "qBittorrent path=>CorgArr path, for example /data/torrents=>/downloads. Separate several with ;" },
+  { group: "qBittorrent", key: "qbit_path_map", label: "Path mapping", hint: "Only needed when qBittorrent and CorgArr see the download folder under different paths. Write the qBittorrent path, =>, then the CorgArr path: /data/torrents=>/downloads. Separate several with ;" },
   { group: "Metadata", key: "comicvine_api_key", label: "ComicVine API key", secret: true },
   { group: "Metadata", key: "metron_username", label: "Metron username" },
   { group: "Metadata", key: "metron_password", label: "Metron password", secret: true },
@@ -17,10 +18,12 @@ const FIELDS: { key: string; label: string; hint?: string; secret?: boolean; tog
   { group: "FlareSolverr", key: "flaresolverr_enabled", label: "Use FlareSolverr, so Suwayomi can reach sources behind Cloudflare's bot check", toggle: true },
   { group: "FlareSolverr", key: "flaresolverr_url", label: "FlareSolverr address", hint: "For example http://flaresolverr:8191. Run your own FlareSolverr; CorgArr does not include one." },
   { group: "FlareSolverr", key: "flaresolverr_timeout", label: "Timeout (seconds)" },
-  { group: "Downloads", key: "indexer_auto_search", label: "Search the indexers for packs when a monitored issue is in no loaded pack", toggle: true },
+  { group: "Downloads", key: "indexer_auto_search", label: "Ask the indexers by itself, at most twice a day per series, when a wanted issue is in no loaded pack", toggle: true },
+  { group: "Downloads", key: "ask_before_upgrade", label: "Ask before replacing files: better formats wait under Wanted, Upgrades until you start them", toggle: true },
+  { group: "Downloads", key: "stall_minutes", label: "Give up on a stalled download after (minutes)", hint: "The release is blocked and another one is tried. 0 turns this off. If your VPN drops often, use a high number: everything stalls at once then." },
   { group: "Requests", key: "auto_approve", label: "Approve user requests automatically", toggle: true },
-  { group: "Files", key: "convert_to_cbz", label: "Convert CBR, CB7, CBT, RAR, 7z and ZIP files to verified CBZ when they enter the library", toggle: true },
-  { group: "Files", key: "recycle_superseded", label: "Move single issues to .recycle when a collected edition replaces them", toggle: true },
+  { group: "Files", key: "convert_to_cbz", label: "Turn CBR, CB7, CBT, RAR and 7z files into CBZ, checking every page", toggle: true },
+  { group: "Files", key: "recycle_superseded", label: "Move single issues to the .recycle folder when a collected edition replaces them", toggle: true },
 ];
 
 /** One tab's settings: only its own fields are loaded into the form and saved. */
@@ -31,12 +34,23 @@ function SettingsForm({ groups, test }: { groups: string[]; test?: "qbittorrent"
   useEffect(() => {
     if (saved.data) setForm(Object.fromEntries(fields.map((f) => [f.key, saved.data[f.key] ?? ""])));
   }, [saved.data]);
-  const save = useAction(() => api("/settings", { method: "PUT", body: form }), [["settings"]]);
-  const check = useAction(() => api<Record<string, string>>("/settings/test"));
+  const dirty = !!saved.data && fields.some((f) => form[f.key] !== undefined && form[f.key] !== (saved.data[f.key] ?? ""));
+  useUnsaved(dirty);
+  const save = useAction(async () => {
+    const reload = async () => {
+      const now = await api<Record<string, string>>("/settings");  // secrets come back masked
+      setForm(Object.fromEntries(fields.map((f) => [f.key, now[f.key] ?? ""])));
+    };
+    try { await api("/settings", { method: "PUT", body: form }); }
+    catch (e) { if ((e as Error).message.startsWith("Saved")) await reload(); throw e; }
+    await reload();
+  }, [["settings"], ["notices"], ["wanted"], ["releases"], ["discover"], ["discover-search"], ["sw-extensions"], ["sw-sources"]]);
+  const check = useAction(() => post("/settings/test", form));  // what is on the screen, saved or not
   const results = test ? Object.entries((check.data as Record<string, string> | undefined) ?? {}).filter(([k]) => k === test || k.startsWith("flaresolverr")) : [];
   return (
     <form onSubmit={(e) => { e.preventDefault(); save.mutate(); }}>
-      {groups.map((group) => (
+      {saved.isLoading && <Loading />}
+      {!saved.isLoading && groups.map((group) => (
         <fieldset key={group}>
           {groups.length > 1 && <h2>{group}</h2>}
           <div className="grid max-w-3xl gap-4 sm:grid-cols-2">
@@ -49,7 +63,7 @@ function SettingsForm({ groups, test }: { groups: string[]; test?: "qbittorrent"
             ) : (
               <label key={f.key} className={`flex flex-col gap-1 text-sm ${f.hint ? "sm:col-span-2" : ""}`}>
                 {f.label}
-                <input type={f.secret ? "password" : "text"} value={form[f.key] ?? ""} autoComplete="off"
+                <input type={f.secret ? "password" : f.key === "stall_minutes" || f.key === "flaresolverr_timeout" ? "number" : "text"} min={0} step={1} value={form[f.key] ?? ""} autoComplete="off"
                   onChange={(e) => setForm({ ...form, [f.key]: e.target.value })} />
                 {f.hint && <span className="text-xs text-muted">{f.hint}</span>}
               </label>
@@ -60,7 +74,7 @@ function SettingsForm({ groups, test }: { groups: string[]; test?: "qbittorrent"
       <div className="mt-5 flex flex-wrap items-center gap-2">
         <Button tone="primary" disabled={save.isPending}>Save</Button>
         {test && <Button type="button" disabled={check.isPending} onClick={() => check.mutate()}>{check.isPending ? "Testing…" : "Test connection"}</Button>}
-        {save.isSuccess && <span className="text-sm text-success">Saved.</span>}
+        {dirty ? <span className="text-sm text-warning">Not saved yet</span> : save.isSuccess && <span role="status" className="text-sm text-success">Saved.</span>}
       </div>
       {results.length > 0 && (
         <ul className="mt-2 text-sm">
@@ -75,9 +89,18 @@ function SettingsForm({ groups, test }: { groups: string[]; test?: "qbittorrent"
   );
 }
 
-function ProfileEditor({ profile }: { profile: Profile }) {
+function ProfileEditor({ profile, onDirty }: { profile: Profile; onDirty: (id: number, dirty: boolean) => void }) {
   const [draft, setDraft] = useState(profile);
-  const save = useAction(() => api(`/profiles/${profile.id}`, { method: "PUT", body: draft }), [["profiles"], ["series"]]);
+  const save = useAction(() => api(`/profiles/${profile.id}`, { method: "PUT", body: draft }), [["profiles"], ["series"], ["wanted"]]);
+  const remove = useAction(() => api(`/profiles/${profile.id}`, { method: "DELETE" }), [["profiles"]]);
+  const rules = (p: Profile) => JSON.stringify([p.ranking, p.cutoff, p.upgrade]);
+  function submit() {
+    // New rules apply to every series at once and can replace files.
+    if (!draft.upgrade || !profile.series || rules(draft) === rules(profile)
+      || confirm(`Save “${draft.name}”? ${profile.series} series use it. Files on disk may be replaced by formats that are better under the new rules.`)) save.mutate();
+  }
+  const dirty = JSON.stringify(draft) !== JSON.stringify(profile);
+  useEffect(() => { onDirty(profile.id, dirty); }, [dirty]);
   function move(index: number, by: number) {
     const ranking = [...draft.ranking];
     [ranking[index], ranking[index + by]] = [ranking[index + by], ranking[index]];
@@ -94,8 +117,8 @@ function ProfileEditor({ profile }: { profile: Profile }) {
             <li key={format} className="flex items-center gap-2 border-t border-line py-1 text-sm">
               <span className="flex-1">{FORMAT_LABEL[format]}</span>
               {format === draft.cutoff && <Badge tone="good">Stop upgrading here</Badge>}
-              <Button type="button" disabled={index === draft.ranking.length - 1} onClick={() => move(index, 1)} aria-label={`Move ${format} up`}>↑</Button>
-              <Button type="button" disabled={index === 0} onClick={() => move(index, -1)} aria-label={`Move ${format} down`}>↓</Button>
+              <Button type="button" className="px-2" disabled={index === draft.ranking.length - 1} onClick={() => move(index, 1)} aria-label={`Move ${format} up`}>↑</Button>
+              <Button type="button" className="px-2" disabled={index === 0} onClick={() => move(index, -1)} aria-label={`Move ${format} down`}>↓</Button>
             </li>
           );
         })}
@@ -111,24 +134,30 @@ function ProfileEditor({ profile }: { profile: Profile }) {
           <input type="checkbox" checked={draft.upgrade} onChange={(e) => setDraft({ ...draft, upgrade: e.target.checked })} />
           Replace files on disk with better formats
         </label>
-        <Button tone="primary" disabled={save.isPending} onClick={() => save.mutate()}>Save profile</Button>
-        {save.isSuccess && <span className="text-success">Saved.</span>}
+        <Button tone="primary" disabled={save.isPending || !draft.name.trim()} onClick={submit}>Save profile</Button>
+        {!profile.default && !profile.series && <Button type="button" tone="danger" disabled={remove.isPending} onClick={() => { if (confirm(`Delete the profile “${profile.name}”?`)) remove.mutate(undefined, { onSuccess: () => onDirty(profile.id, false) }); }}>Delete</Button>}
+        <span className="text-muted">Used by {profile.series ?? 0} series</span>
+        {dirty ? <span className="text-warning">Not saved yet</span> : save.isSuccess && <span role="status" className="text-success">Saved.</span>}
       </div>
-      <ErrorNote error={save.error} />
+      <ErrorNote error={save.error ?? remove.error} />
     </div>
   );
 }
 
 function Profiles() {
   const profiles = useQuery({ queryKey: ["profiles"], queryFn: () => api<Profile[]>("/profiles") });
+  const [dirty, setDirty] = useState<Record<number, boolean>>({});
+  const mark = useCallback((id: number, on: boolean) => setDirty((d) => ({ ...d, [id]: on })), []);
+  useUnsaved(Object.values(dirty).some(Boolean));  // the router takes one question per page
   const add = useAction(() => post("/profiles", {
-    name: `Profile ${(profiles.data?.length ?? 0) + 1}`, ranking: ["issue", "tpb", "volume", "hardcover", "omnibus"], cutoff: "omnibus", upgrade: true,
+    name: Array.from({ length: 99 }, (_, i) => `Profile ${i + 2}`).find((n) => !profiles.data?.some((p) => p.name === n)), ranking: ["issue", "tpb", "volume", "hardcover", "omnibus"], cutoff: "omnibus", upgrade: true,
   }), [["profiles"]]);
   return (
     <>
       
       <ErrorNote error={profiles.error ?? add.error} />
-      <div className="grid gap-3 lg:grid-cols-2">{profiles.data?.map((p) => <ProfileEditor key={p.id} profile={p} />)}</div>
+      {profiles.isLoading && <Loading />}
+      <div className="grid gap-3 lg:grid-cols-2">{profiles.data?.map((p) => <ProfileEditor key={p.id} profile={p} onDirty={mark} />)}</div>
       <Button className="mt-3" onClick={() => add.mutate()}>Add profile</Button>
     </>
   );
@@ -140,10 +169,11 @@ function Indexers() {
   const blank = { name: "", kind: "torznab", url: "", api_key: "", categories: "7030", enabled: true };
   const [form, setForm] = useState(blank);
   const [tested, setTested] = useState<Record<number, string>>({});
+  useUnsaved(!!form.api_key || !["", "Nyaa"].includes(form.name) || !["", "https://nyaa.si"].includes(form.url));
   const list = useQuery({ queryKey: ["indexers"], queryFn: () => api<IndexerRow[]>("/indexers") });
-  const add = useAction(() => post("/indexers", form).then(() => setForm(blank)), [["indexers"]]);
-  const remove = useAction((id: number) => api(`/indexers/${id}`, { method: "DELETE" }), [["indexers"]]);
-  const toggle = useAction((i: IndexerRow) => api(`/indexers/${i.id}`, { method: "PUT", body: { ...i, enabled: !i.enabled } }), [["indexers"]]);
+  const add = useAction(() => post("/indexers", form).then(() => setForm(blank)), [["indexers"], ["releases"]]);
+  const remove = useAction((id: number) => api(`/indexers/${id}`, { method: "DELETE" }), [["indexers"], ["releases"]]);
+  const toggle = useAction((i: IndexerRow) => api(`/indexers/${i.id}`, { method: "PUT", body: { ...i, enabled: !i.enabled } }), [["indexers"], ["releases"]]);
   const test = useAction((id: number) => post(`/indexers/${id}/test`)
     .then((r) => setTested((t) => ({ ...t, [id]: (r as { result: string }).result })))
     .catch((e: Error) => setTested((t) => ({ ...t, [id]: `Failed: ${e.message}` }))));
@@ -151,16 +181,18 @@ function Indexers() {
   const addNyaa = useAction(
     () => (post("/indexers", { ...blank, kind: "nyaa", name: "Nyaa", url: "https://nyaa.si", categories: "3_1" }) as Promise<IndexerRow>)
       .then((i) => { test.mutate(i.id); }),
-    [["indexers"]],
+    [["indexers"], ["releases"]],
   );
   return (
     <>
       
       <p className="mb-2 text-sm text-muted">
-        Jackett and Prowlarr indexers are added by their Torznab address and API key. A torrent found by an indexer is
-        loaded into qBittorrent as a pack with nothing downloading; CorgArr then turns on only the files it needs.
+        Indexers are the sites CorgArr searches for torrents. nyaa.si works by itself; others are added through Jackett or
+        Prowlarr with the address and API key those show. A torrent found is loaded into qBittorrent with nothing
+        downloading, and only the files that are needed are switched on.
       </p>
       <ErrorNote error={list.error ?? add.error ?? addNyaa.error ?? remove.error ?? toggle.error} />
+      {list.isLoading && <Loading />}
       {list.data && !list.data.some((i) => i.kind === "nyaa") && (
         <p className="mb-3"><Button tone="primary" disabled={addNyaa.isPending} onClick={() => addNyaa.mutate()}>Add nyaa.si</Button></p>
       )}
@@ -174,22 +206,23 @@ function Indexers() {
             {tested[i.id] && <span className={tested[i.id].startsWith("OK") ? "text-success" : "text-error"}>{tested[i.id]}</span>}
             <label className="flex items-center gap-1"><input type="checkbox" checked={i.enabled} onChange={() => toggle.mutate(i)} /> On</label>
             <Button disabled={test.isPending} onClick={() => test.mutate(i.id)}>Test</Button>
-            <Button tone="danger" onClick={() => remove.mutate(i.id)}>Remove</Button>
+            <Button tone="danger" onClick={() => { if (confirm(`Remove the indexer “${i.name}”?${i.api_key ? " Its API key is lost." : ""}`)) remove.mutate(i.id); }}>Remove</Button>
           </li>
         ))}
       </ul>
       <form className="mt-3 flex flex-wrap items-end gap-2" onSubmit={(e) => { e.preventDefault(); add.mutate(); }}>
         <select value={form.kind} aria-label="Indexer type" onChange={(e) => setForm(e.target.value === "nyaa"
-          ? { ...blank, kind: "nyaa", name: "Nyaa", url: "https://nyaa.si", categories: "3_1" } : blank)}>
+          ? { ...form, kind: "nyaa", name: form.name || "Nyaa", url: form.url || "https://nyaa.si", categories: "3_1" }
+          : { ...form, kind: "torznab", name: form.name === "Nyaa" ? "" : form.name, url: form.url === "https://nyaa.si" ? "" : form.url, categories: "7030" })}>
           <option value="torznab">Torznab (Jackett, Prowlarr)</option>
           <option value="nyaa">nyaa.si RSS</option>
         </select>
-        <input className="w-32" placeholder="Name" value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} />
+        <input className="w-32" placeholder="Name" aria-label="Name" value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} />
         <input className="min-w-64 flex-1" value={form.url} onChange={(e) => setForm({ ...form, url: e.target.value })}
-          placeholder={nyaa ? "https://nyaa.si" : "Torznab address, e.g. http://192.168.1.71:9696/1"} />
-        {!nyaa && <input className="w-48" type="password" placeholder="API key" autoComplete="off" value={form.api_key}
+          aria-label="Address" placeholder={nyaa ? "https://nyaa.si" : "Torznab address, e.g. http://prowlarr:9696/1"} />
+        {!nyaa && <input className="w-48" type="password" placeholder="API key" aria-label="API key" autoComplete="off" value={form.api_key}
           onChange={(e) => setForm({ ...form, api_key: e.target.value })} />}
-        <input className="w-28" placeholder="Categories" value={form.categories} title={nyaa ? "3_1 is Literature, English-translated" : "7030 is Comics"}
+        <input className="w-28" placeholder="Categories" aria-label="Categories" value={form.categories} title={nyaa ? "3_1 is Literature, English-translated" : "7030 is Comics"}
           onChange={(e) => setForm({ ...form, categories: e.target.value })} />
         <Button disabled={!form.name || !form.url || add.isPending}>Add indexer</Button>
       </form>
@@ -218,6 +251,7 @@ function SourceKinds() {
         then only offered the sources of its own kind.
       </p>
       <ErrorNote error={sources.error ?? set.error} />
+      {sources.isLoading && <Loading />}
       {sources.data?.length === 0 && <Empty>No sources yet. Install an extension above.</Empty>}
       <ul className="max-w-2xl text-sm">
         {sources.data?.map((s) => (
@@ -261,23 +295,24 @@ function Extensions() {
         extension repository you trust, then install the extensions you want.
       </p>
       <ErrorNote error={data.error ?? addStore.error ?? removeStore.error ?? act.error} />
+      {data.isLoading && <Loading />}
       <form className="flex gap-2" onSubmit={(e) => { e.preventDefault(); addStore.mutate(); }}>
-        <input className="flex-1" placeholder="Extension repository index URL (https://…/index.min.json)" value={url} onChange={(e) => setUrl(e.target.value)} />
+        <input className="flex-1" aria-label="Extension repository index URL" placeholder="Extension repository index URL (https://…/index.min.json)" value={url} onChange={(e) => setUrl(e.target.value)} />
         <Button disabled={!url.trim() || addStore.isPending}>Add repository</Button>
       </form>
       <ul className="mt-2 text-sm">
         {data.data?.stores.map((s) => (
           <li key={s.indexUrl} className="flex items-center gap-2 border-t border-line py-1">
             <span className="min-w-0 flex-1 truncate">{s.name || s.indexUrl}</span>
-            <Button tone="danger" onClick={() => removeStore.mutate(s.indexUrl)}>Remove</Button>
+            <Button tone="danger" onClick={() => { if (confirm(`Remove the repository “${s.name || s.indexUrl}”? Installed extensions stay.`)) removeStore.mutate(s.indexUrl); }}>Remove</Button>
           </li>
         ))}
       </ul>
       {data.data && data.data.stores.length === 0 && <Empty>No extension repository added yet.</Empty>}
       {!!data.data?.extensions.length && (
         <>
-          <input className="mt-3 w-full" placeholder="Find an extension by name or language" value={filter} onChange={(e) => setFilter(e.target.value)} />
-          <table className="mt-2 w-full">
+          <input className="mt-3 w-full" placeholder="Find an extension by name or language" aria-label="Find an extension by name or language" value={filter} onChange={(e) => setFilter(e.target.value)} />
+          <table className="stack mt-2 w-full">
             <tbody>
               {shown?.map((e) => (
                 <tr key={e.pkgName}>
@@ -288,7 +323,7 @@ function Extensions() {
                   <td className="text-right">
                     {e.hasUpdate && <Button disabled={act.isPending} onClick={() => act.mutate({ pkg: e.pkgName, action: "update" })}>Update</Button>}{" "}
                     {e.isInstalled
-                      ? <Button tone="danger" disabled={act.isPending} onClick={() => act.mutate({ pkg: e.pkgName, action: "uninstall" })}>Uninstall</Button>
+                      ? <Button tone="danger" disabled={act.isPending} onClick={() => { if (confirm(`Uninstall ${e.name}? Series linked to it stop downloading.`)) act.mutate({ pkg: e.pkgName, action: "uninstall" }); }}>Uninstall</Button>
                       : <Button disabled={act.isPending} onClick={() => act.mutate({ pkg: e.pkgName, action: "install" })}>Install</Button>}
                   </td>
                 </tr>
@@ -305,24 +340,26 @@ function Extensions() {
 function Users() {
   const users = useQuery({ queryKey: ["users"], queryFn: () => api<User[]>("/users") });
   const [form, setForm] = useState({ username: "", password: "", role: "user" });
+  useUnsaved(!!form.username || !!form.password);
   const add = useAction(() => post("/users", form).then(() => setForm({ username: "", password: "", role: "user" })), [["users"]]);
   const remove = useAction((id: number) => api(`/users/${id}`, { method: "DELETE" }), [["users"]]);
   return (
     <>
       
       <ErrorNote error={users.error ?? add.error ?? remove.error} />
+      {users.isLoading && <Loading />}
       <ul className="text-sm">
         {users.data?.map((u) => (
           <li key={u.id} className="flex items-center gap-2 border-t border-line py-1">
-            <span className="flex-1">{u.username}</span>
+            <span className="min-w-0 flex-1 break-all">{u.username}</span>
             <Badge tone={u.role === "admin" ? "good" : "muted"}>{u.role}</Badge>
             <Button tone="danger" onClick={() => { if (confirm(`Delete user "${u.username}" and their requests?`)) remove.mutate(u.id); }}>Delete</Button>
           </li>
         ))}
       </ul>
       <form className="mt-3 flex flex-wrap gap-2" onSubmit={(e) => { e.preventDefault(); add.mutate(); }}>
-        <input placeholder="Username" value={form.username} onChange={(e) => setForm({ ...form, username: e.target.value })} autoComplete="off" />
-        <input placeholder="Password (8+ characters)" type="password" value={form.password} autoComplete="new-password"
+        <input placeholder="Username" aria-label="Username" value={form.username} onChange={(e) => setForm({ ...form, username: e.target.value })} autoComplete="off" />
+        <input placeholder="Password (8+ characters)" aria-label="Password (8+ characters)" type="password" value={form.password} autoComplete="new-password"
           onChange={(e) => setForm({ ...form, password: e.target.value })} />
         <select value={form.role} onChange={(e) => setForm({ ...form, role: e.target.value })} aria-label="Role">
           <option value="user">User</option>
@@ -339,33 +376,28 @@ const TABS: { id: string; label: string; about: string }[] = [
   { id: "client", label: "Download client", about: "The qBittorrent that does all torrent transfers. CorgArr only calls its Web API." },
   { id: "indexers", label: "Indexers", about: "" },
   { id: "metadata", label: "Metadata", about: "Where series, issue and cover data come from. Manga uses AniList and needs no key." },
-  { id: "suwayomi", label: "Suwayomi", about: "" },
-  { id: "profiles", label: "Format profiles", about: "" },
+  { id: "suwayomi", label: "Suwayomi", about: "Suwayomi downloads single issues and chapters straight from websites, without torrents. It runs inside CorgArr." },
+  { id: "profiles", label: "Format profiles", about: "Which formats you prefer. A series downloads the best one there is and, if you want, replaces it when a better one turns up." },
   { id: "users", label: "Users", about: "" },
 ];
 
 export default function Settings() {
-  const fromHash = () => TABS.find((t) => t.id === window.location.hash.slice(1))?.id ?? "general";
-  const [tab, setTab] = useState(fromHash);
-  useEffect(() => {
-    const onHash = () => setTab(fromHash());
-    window.addEventListener("hashchange", onHash);
-    return () => window.removeEventListener("hashchange", onHash);
-  }, []);
+  const { hash } = useLocation();
+  const tab = TABS.find((t) => t.id === hash.slice(1))?.id ?? "general";
   const current = TABS.find((t) => t.id === tab)!;
   return (
     <>
       <h1>Settings</h1>
-      <div role="tablist" className="mt-3 flex gap-1 overflow-x-auto overflow-y-hidden border-b border-line">
+      <nav aria-label="Settings" className="mt-3 flex flex-wrap gap-x-1 border-b border-line">
         {TABS.map((t) => (
-          <button key={t.id} role="tab" aria-selected={t.id === tab} onClick={() => { window.location.hash = t.id; }}
+          <Link key={t.id} to={`#${t.id}`} aria-current={t.id === tab ? "page" : undefined}
             className={`whitespace-nowrap border-b-2 px-3 py-2 text-sm ${
               t.id === tab ? "border-brand text-brand" : "border-transparent text-muted hover:text-ink"}`}>
             {t.label}
-          </button>
+          </Link>
         ))}
-      </div>
-      <div role="tabpanel" className="settings-panel pt-4">
+      </nav>
+      <div className="pt-4">
         {current.about && <p className="mb-4 text-sm text-muted">{current.about}</p>}
         {tab === "general" && <SettingsForm groups={["Requests", "Downloads", "Files"]} />}
         {tab === "client" && <SettingsForm groups={["qBittorrent"]} test="qbittorrent" />}

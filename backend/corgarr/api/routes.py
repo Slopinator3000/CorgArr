@@ -1,8 +1,11 @@
 from dataclasses import asdict
+from datetime import timedelta
+from urllib.parse import quote
 from xml.sax.saxutils import escape
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Response, UploadFile
 from pydantic import BaseModel
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from .. import auth
@@ -13,12 +16,13 @@ from ..jobs import tasks
 from ..metadata import base as metadata
 from ..metadata import combined
 from ..importer import library_import
-from ..models import (FORMATS, Collection, CollectionEntry, Edition, FormatProfile, Grab, History, Indexer, Issue,
-                      LibraryFile, Request, Series, Torrent, TorrentFile, User, log)
-from ..models import sort_key
+from ..models import (FORMATS, Blocked, Collection, CollectionEntry, Edition, FormatProfile, Grab, History, Indexer, Issue,
+                      LibraryFile, Request, Series, SeriesSearch, Torrent, TorrentFile, User, log)
+from ..models import naive_now, sort_key
 from ..parsing.filename import normalize
-from ..sources import indexers, qbittorrent, suwayomi, torrent_packs
+from ..sources import blocklist, indexers, qbittorrent, suwayomi, torrent_packs
 from ..util import safe_error
+from . import notices as notice_board
 
 router = APIRouter(prefix="/api")
 user_dep = Depends(auth.current_user)
@@ -29,6 +33,30 @@ def _or_404(obj, what: str):
     if obj is None:
         raise HTTPException(404, f"{what} not found")
     return obj
+
+
+def _exclusive():
+    """The job lock, as a readable 503 when a long import holds it."""
+    from contextlib import contextmanager
+
+    @contextmanager
+    def held():
+        if not tasks._lock.acquire(timeout=25):
+            raise HTTPException(503, "CorgArr is busy importing or searching. Try again in a moment.")
+        try:
+            yield
+        finally:
+            tasks._lock.release()
+
+    return held()
+
+
+def _locked():
+    with _exclusive():
+        yield
+
+
+lock_dep = Depends(_locked)  # for a route that deletes what a running import may be using
 
 
 def _library_online(db: Session) -> None:
@@ -46,6 +74,8 @@ def _upstream(fn, *args, **kwargs):
         return fn(*args, **kwargs)
     except HTTPException:
         raise
+    except tasks.Busy as exc:
+        raise HTTPException(503, str(exc))
     except Exception as exc:
         raise HTTPException(502, safe_error(exc))
 
@@ -145,6 +175,9 @@ def read_settings(db: Session = Depends(get_db), _: User = admin_dep):
 
 @router.put("/settings")
 def write_settings(values: dict[str, str], db: Session = Depends(get_db), _: User = admin_dep):
+    for key, name in (("stall_minutes", "The stalled download limit"), ("flaresolverr_timeout", "The FlareSolverr timeout")):
+        if key in values and not values[key].strip().isdecimal():
+            raise HTTPException(422, f"{name} must be a whole number, 0 or more")
     set_settings(db, values)
     # FlareSolverr and downloadAsCbz live in Suwayomi's own settings; push the current values over.
     if any(k.startswith("flaresolverr") for k in values):
@@ -155,9 +188,11 @@ def write_settings(values: dict[str, str], db: Session = Depends(get_db), _: Use
     return read_settings(db)
 
 
-@router.get("/settings/test")
-def test_connections(db: Session = Depends(get_db), _: User = admin_dep):
+@router.post("/settings/test")
+def test_connections(values: dict[str, str] | None = None, db: Session = Depends(get_db), _: User = admin_dep):
+    """Try the connections with the values given, saved or not. A masked secret means the saved one."""
     settings = get_settings(db)
+    settings |= {k: v for k, v in (values or {}).items() if k in settings and not (k in SECRET_KEYS and v == MASK)}
     out = {}
     qb = qbittorrent.from_settings(settings)
     try:
@@ -169,8 +204,8 @@ def test_connections(db: Session = Depends(get_db), _: User = admin_dep):
         out["suwayomi"] = f"OK, {len(sw.sources())} source(s)"
         if flag(settings, "flaresolverr_enabled"):
             state = sw.flaresolverr_status()
-            out["flaresolverr (in Suwayomi)"] = (f"enabled at {state['flareSolverrUrl']}"
-                                                 if state.get("flareSolverrEnabled") else "not accepted; save the Suwayomi settings again")
+            same = state.get("flareSolverrEnabled") and state.get("flareSolverrUrl") == settings["flaresolverr_url"].strip()
+            out["flaresolverr (in Suwayomi)"] = "OK, in use" if same else "Not in use yet: save these settings"
     except Exception as exc:
         out["suwayomi"] = f"Failed: {safe_error(exc)}"
     if flag(settings, "flaresolverr_enabled"):
@@ -206,22 +241,41 @@ def _profile(p: FormatProfile) -> dict:
     return {"id": p.id, "name": p.name, "ranking": p.ranking, "cutoff": p.cutoff, "upgrade": p.upgrade}
 
 
-def _check_profile(body: ProfileBody):
-    if not body.ranking or set(body.ranking) - set(FORMATS) or len(set(body.ranking)) != len(body.ranking):
-        raise HTTPException(422, f"Ranking must list each of these at most once: {', '.join(FORMATS)}")
+def _check_profile(db: Session, body: ProfileBody, own: int | None = None):
+    body.name = body.name.strip()
+    if not body.name:
+        raise HTTPException(422, "Give the profile a name")
+    if db.query(FormatProfile).filter(FormatProfile.name == body.name, FormatProfile.id != (own or 0)).count():
+        raise HTTPException(409, f"There is a profile named '{body.name}' already")
+    if sorted(body.ranking) != sorted(FORMATS):
+        raise HTTPException(422, f"Ranking must list each of these once: {', '.join(FORMATS)}")
     if body.cutoff not in body.ranking:
         raise HTTPException(422, "Cutoff must be one of the ranked formats")
 
 
 @router.get("/profiles")
 def list_profiles(db: Session = Depends(get_db), _: User = user_dep):
-    engine.default_profile(db)
-    return [_profile(p) for p in db.query(FormatProfile).order_by(FormatProfile.id)]
+    default = engine.default_profile(db)
+    used = [s.profile_id or default.id for s in db.query(Series)]
+    return [_profile(p) | {"series": used.count(p.id), "default": p.id == default.id}
+            for p in db.query(FormatProfile).order_by(FormatProfile.id)]
+
+
+@router.delete("/profiles/{profile_id}")
+def delete_profile(profile_id: int, db: Session = Depends(get_db), _: User = admin_dep):
+    profile = _or_404(db.get(FormatProfile, profile_id), "Profile")
+    if profile.id == engine.default_profile(db).id:
+        raise HTTPException(409, "The first profile is the default and stays")
+    if count := db.query(Series).filter_by(profile_id=profile.id).count():
+        raise HTTPException(409, f"{count} series use this profile. Give them another one first.")
+    db.delete(profile)
+    db.commit()
+    return {"ok": True}
 
 
 @router.post("/profiles")
 def create_profile(body: ProfileBody, db: Session = Depends(get_db), _: User = admin_dep):
-    _check_profile(body)
+    _check_profile(db, body)
     profile = FormatProfile(**body.model_dump())
     db.add(profile)
     db.commit()
@@ -230,34 +284,50 @@ def create_profile(body: ProfileBody, db: Session = Depends(get_db), _: User = a
 
 @router.put("/profiles/{profile_id}")
 def update_profile(profile_id: int, body: ProfileBody, db: Session = Depends(get_db), _: User = admin_dep):
-    _check_profile(body)
+    _check_profile(db, body, profile_id)
     profile = _or_404(db.get(FormatProfile, profile_id), "Profile")
     profile.name, profile.ranking, profile.cutoff, profile.upgrade = body.name, body.ranking, body.cutoff, body.upgrade
+    db.flush()
+    for series in db.query(Series):
+        engine.refresh_requests(db, series)
     db.commit()
     tasks.library_changed()
     return _profile(profile)
 
 
 # Metadata search and series ------------------------------------------------------
-def _statuses(db: Session) -> dict[int, str]:
-    """What a requester sees for each library series: available, partial, requested or pending."""
+def _statuses(db: Session, user: User) -> dict[int, str]:
+    """What this person sees for each library series: available, partial, requested, pending,
+    or looking: nobody asked, but an admin has CorgArr look for all of it.
+
+    Only requests for the whole series count, and one that waits only for whoever sent it (and for
+    admins): somebody else's request for one issue does not keep others from asking.
+    """
     asked: dict[int, str] = {}
-    for r in db.query(Request).filter(Request.status.in_(("pending", "approved"))):
-        if asked.get(r.series_id) != "requested":
-            asked[r.series_id] = "requested" if r.status == "approved" else "pending"
+    for r in db.query(Request).filter(Request.status.in_(("pending", "approved")), Request.issue_id.is_(None), Request.edition_id.is_(None)):
+        if r.status == "approved":
+            asked[r.series_id] = "requested"
+        elif r.user_id == user.id or user.role == "admin":
+            asked.setdefault(r.series_id, "pending")
     out = {}
     for s in db.query(Series):
         cov = engine.coverage(db, s)
         have = sum(1 for rank in cov.values() if rank >= 0)
         if cov and have == len(cov):
             out[s.id] = "available"
+        elif s.id in asked and (asked[s.id] == "pending" or _looking(s, cov)):
+            out[s.id] = asked[s.id]
+        elif _looking(s, cov):
+            out[s.id] = "looking"
         elif have:
             out[s.id] = "partial"
-        elif s.id in asked:
-            out[s.id] = asked[s.id]
-        elif s.monitored:
-            out[s.id] = "requested"
     return out
+
+
+def _looking(series: Series, cov: dict[int, int]) -> bool:
+    """Whether everything that is missing is being looked for."""
+    missing = {i for i, rank in cov.items() if rank < 0}
+    return missing <= engine.wanted_ids(series) if missing else series.monitored and not cov
 
 
 def _card(series: Series) -> dict:
@@ -268,11 +338,11 @@ def _card(series: Series) -> dict:
 
 
 @router.get("/discover")
-def discover(db: Session = Depends(get_db), _: User = user_dep):
+def discover(db: Session = Depends(get_db), user: User = user_dep):
     """The landing page: trending and new series from the metadata sources, plus the library's latest."""
     sections, errors = metadata.discover(get_settings(db))
     in_library = {(s.provider, s.provider_id): s.id for s in db.query(Series)}
-    status = _statuses(db)
+    status = _statuses(db, user)
     out = []
     for heading, results in sections.items():
         items = []
@@ -291,27 +361,28 @@ def discover(db: Session = Depends(get_db), _: User = user_dep):
             break
     if recent:
         out.insert(0, {"title": "Recently added", "items": recent})
-    return {"sections": out, "errors": errors}
+    return {"sections": out, "errors": errors if user.role == "admin" else []}
 
 
 @router.get("/search")
-def search(q: str, kind: str = "comic", db: Session = Depends(get_db), _: User = user_dep):
+def search(q: str, kind: str = "all", db: Session = Depends(get_db), user: User = user_dep):
+    """Series by name, comics and manga together unless kind says otherwise. Best name match first."""
     found, errors = [], []
     in_library = {(s.provider, s.provider_id): s.id for s in db.query(Series)}
-    status = _statuses(db)
-    for provider in metadata.providers(get_settings(db)).values():
-        if provider.kind != kind:
-            continue
+    status = _statuses(db, user)
+    sources = [p for p in metadata.providers(get_settings(db)).values() if kind in ("all", p.kind)]
+    for provider in sources:
         try:
             for r in provider.search(q):
                 series_id = in_library.get((r.provider, r.provider_id))
                 found.append(asdict(r) | {"series_id": series_id, "status": status.get(series_id)})
         except Exception as exc:
-            errors.append(safe_error(exc))
-    if kind == "comic" and not found and not errors and not any(
-            p.kind == "comic" for p in metadata.providers(get_settings(db)).values()):
-        errors.append("No comic metadata source is configured. Add a ComicVine API key or a Metron account in Settings.")
-    return {"results": found, "errors": errors}
+            errors.append(safe_error(exc) if user.role == "admin" else
+                          f"{'Comics' if provider.kind == 'comic' else 'Manga'} could not be searched just now. Try again later.")
+    want = normalize(q)
+    found.sort(key=lambda r: (normalize(r["title"]) != want, not normalize(r["title"]).startswith(want)))
+    return {"results": found, "errors": errors,
+            "no_comics": kind != "manga" and not any(p.kind == "comic" for p in sources)}
 
 
 def _series_summary(db: Session, s: Series) -> dict:
@@ -324,7 +395,7 @@ def _series_summary(db: Session, s: Series) -> dict:
     }
 
 
-def _series_detail(db: Session, s: Series) -> dict:
+def _series_detail(db: Session, s: Series, user: User | None = None) -> dict:
     profile = engine.profile_for(db, s)
     cov = engine.coverage(db, s)
     pending = engine.coverage(db, s, include_pending=True)
@@ -336,8 +407,14 @@ def _series_detail(db: Session, s: Series) -> dict:
     in_packs = {row.edition_id for row in db.query(TorrentFile.edition_id).filter(
         TorrentFile.status == "indexed", TorrentFile.edition_id.in_([e.id for e in s.editions] or [-1]))}
     issues = sorted(s.issues, key=lambda i: (i.sort is None, i.sort or 0, i.number))
+    asked = db.query(Request).filter_by(series_id=s.id, user_id=user.id).order_by(Request.id.desc()).all() if user else []
+    file_count = db.query(LibraryFile).filter(LibraryFile.recycled.is_(False)).filter(
+        LibraryFile.issue_id.in_(list(cov) or [-1]) | LibraryFile.edition_id.in_([e.id for e in s.editions] or [-1])).count()
     return _series_summary(db, s) | {
-        "description": s.description,
+        "file_count": file_count,
+        "description": s.description, "monitor_new": bool(s.monitor_new),
+        "refreshed": s.refreshed.isoformat() if s.refreshed else None,
+        "requests": [{"id": q.id, "status": q.status, "issue_id": q.issue_id, "edition_id": q.edition_id} for q in asked],
         "profile": _profile(profile),
         "issues": [{
             "id": i.id, "number": i.number, "title": i.title, "release_date": i.release_date,
@@ -363,27 +440,39 @@ def _adopt_files(db: Session, series: Series) -> None:
             log(db, "scan", f"'{series.title}' already has {found} file(s) in the library")
 
 
-def _create_series(db: Session, provider: str, provider_id: str, monitor: bool) -> Series:
+MONITOR = ("all", "new", "none")
+
+
+def _create_series(db: Session, provider: str, provider_id: str, monitor: str, commit: bool = True) -> Series:
+    """Add a series. monitor: 'all' its issues, only 'new' ones from now on, or 'none'."""
     existing = db.query(Series).filter_by(provider=provider, provider_id=provider_id).first()
     if existing:
         return existing
     source = metadata.providers(get_settings(db)).get(provider)
     if not source:
         raise HTTPException(422, f"Metadata source '{provider}' is not configured")
-    data = _upstream(source.fetch, provider_id)
-    series = Series(kind=data.kind, title=data.title, provider=provider, provider_id=provider_id, monitored=monitor)
+    data = _upstream(metadata.fetch_recent, source, provider_id)
+    series = Series(kind=data.kind, title=data.title, provider=provider, provider_id=provider_id,
+                    monitored=monitor != "none", monitor_new=monitor != "none", refreshed=naive_now(),
+                    refreshed_full=naive_now(), source_issue_count=data.issue_count)
     db.add(series)
-    metadata.apply(db, series, data, monitor_new=monitor)
-    _adopt_files(db, series)
-    log(db, "series", f"Added '{series.title}' with {len(series.issues)} issue(s)")
-    db.commit()
+    try:
+        db.flush()
+    except IntegrityError:  # someone else added it in this very moment
+        db.rollback()
+        return db.query(Series).filter_by(provider=provider, provider_id=provider_id).one()
+    metadata.apply(db, series, data, monitor_new=monitor == "all")
+    if commit:
+        _adopt_files(db, series)
+        log(db, "series", f"Added '{series.title}' with {len(series.issues)} issue(s)")
+        db.commit()
     return series
 
 
 class AddSeries(BaseModel):
     provider: str
     provider_id: str
-    monitor: bool = True
+    monitor: str = "all"  # all | new | none
 
 
 @router.get("/series")
@@ -393,39 +482,51 @@ def list_series(db: Session = Depends(get_db), _: User = user_dep):
 
 @router.post("/series")
 def add_series(body: AddSeries, db: Session = Depends(get_db), _: User = admin_dep):
+    if body.monitor not in MONITOR:
+        raise HTTPException(422, "Monitor must be all, new or none")
     series = _create_series(db, body.provider, body.provider_id, body.monitor)
-    tasks.library_changed()
+    tasks.library_changed(series.id)
     return _series_detail(db, series)
 
 
 @router.get("/series/{series_id}")
-def get_series(series_id: int, db: Session = Depends(get_db), _: User = user_dep):
-    return _series_detail(db, _or_404(db.get(Series, series_id), "Series"))
+def get_series(series_id: int, db: Session = Depends(get_db), user: User = user_dep):
+    return _series_detail(db, _or_404(db.get(Series, series_id), "Series"), user)
 
 
 class SeriesPatch(BaseModel):
-    monitored: bool | None = None  # also sets every issue
+    monitored: bool | None = None  # the series switch; issues keep their ticks
+    monitor_new: bool | None = None
+    set_issues: str | None = None  # once: tick all | missing | none
     profile_id: int | None = None
     suwayomi_manga_id: int | None = None
     unlink_suwayomi: bool = False
 
 
 @router.patch("/series/{series_id}")
-def patch_series(series_id: int, body: SeriesPatch, db: Session = Depends(get_db), _: User = admin_dep):
+def patch_series(series_id: int, body: SeriesPatch, db: Session = Depends(get_db), user: User = admin_dep):
     series = _or_404(db.get(Series, series_id), "Series")
+    if body.set_issues not in (None, "all", "missing", "none"):
+        raise HTTPException(422, "set_issues must be all, missing or none")
     if body.monitored is not None:
         series.monitored = body.monitored
+    if body.monitor_new is not None:
+        series.monitor_new = body.monitor_new
+    if body.set_issues:
+        cov = engine.coverage(db, series)
         for issue in series.issues:
-            issue.monitored = body.monitored
+            issue.monitored = body.set_issues == "all" or (body.set_issues == "missing" and cov[issue.id] == -1)
     if body.profile_id is not None:
         series.profile_id = _or_404(db.get(FormatProfile, body.profile_id), "Profile").id
     if body.suwayomi_manga_id is not None:
         series.suwayomi_manga_id = body.suwayomi_manga_id
     if body.unlink_suwayomi:
         series.suwayomi_manga_id = None
+    db.flush()
+    engine.refresh_requests(db, series)
     db.commit()
-    tasks.library_changed()
-    return _series_detail(db, series)
+    tasks.library_changed(series.id)
+    return _series_detail(db, series, user)
 
 
 @router.post("/series/{series_id}/refresh")
@@ -434,19 +535,18 @@ def refresh_series(series_id: int, db: Session = Depends(get_db), _: User = admi
     source = metadata.providers(get_settings(db)).get(series.provider)
     if not source:
         raise HTTPException(422, f"Metadata source '{series.provider}' is not configured")
-    metadata.apply(db, series, _upstream(source.fetch, series.provider_id), monitor_new=series.monitored)
-    db.commit()
-    tasks.library_changed()
-    return _series_detail(db, series)
+    new = tasks.refresh_series(db, series, _upstream(source.fetch, series.provider_id))
+    tasks.library_changed(series.id)
+    return _series_detail(db, series, _) | {"new_issues": len(new)}
 
 
 @router.delete("/series/{series_id}")
-def delete_series(series_id: int, files: str = "keep", db: Session = Depends(get_db), _: User = admin_dep):
+def delete_series(series_id: int, files: str = "keep", _: User = admin_dep, _l=lock_dep, db: Session = Depends(get_db)):
     """Remove a series from the database.
 
     files says what happens to its files in the library: 'keep' leaves them, 'recycle'
     moves them to <library>/.recycle, 'delete' removes them for good. Only files CorgArr
-    has on record for this series are touched; downloads in qBittorrent are not.
+    has on record for this series are touched. Running downloads for it stop.
     """
     from pathlib import Path
 
@@ -459,6 +559,8 @@ def delete_series(series_id: int, files: str = "keep", db: Session = Depends(get
     edition_ids = [e.id for e in series.editions] or [-1]
     if files != "keep":
         _library_online(db)
+    tasks.halt_all(db, db.query(Grab).filter_by(series_id=series.id, status="pending").all())
+    if files != "keep":
         records = db.query(LibraryFile).filter(
             LibraryFile.recycled.is_(False),
             LibraryFile.issue_id.in_(issue_ids) | LibraryFile.edition_id.in_(edition_ids)).all()
@@ -467,19 +569,28 @@ def delete_series(series_id: int, files: str = "keep", db: Session = Depends(get
             pipeline.recycle(db, records)
             db.flush()  # save the moves before the series' file records are cleared below
         else:
-            for record in records:
+            for n, record in enumerate(records):
                 try:
                     Path(record.path).unlink(missing_ok=True)
                 except OSError as exc:
-                    raise HTTPException(500, f"Could not delete {Path(record.path).name}: {exc.strerror}. Nothing else was changed.")
+                    db.commit()  # the records of the files that are gone
+                    raise HTTPException(500, f"Could not delete {Path(record.path).name}: {exc.strerror}. {n} of {len(records)} "
+                                             "file(s) were deleted before it; the series is still in the library.")
+                db.delete(record)
         for folder in folders:
             library_import._remove_empty_dirs(folder)
         verb = "moved to .recycle" if files == "recycle" else "deleted"
         log(db, "series", f"Removed '{series.title}': {len(records)} file(s) {verb}")
     db.query(LibraryFile).filter(LibraryFile.issue_id.in_(issue_ids) | LibraryFile.edition_id.in_(edition_ids)).delete(
         synchronize_session=False)
+    # Ids are used again: nothing of this series may be left for the next one.
+    db.query(SeriesSearch).filter_by(series_id=series.id).delete()
+    db.query(Torrent).filter_by(for_series=series.id).update({"for_series": None})
+    db.query(Torrent).filter(Torrent.for_issue.in_(issue_ids)).update({"for_issue": None}, synchronize_session=False)
+    db.query(Blocked).filter_by(series_id=series.id).update({"series_id": None})
+    db.flush()
     db.query(TorrentFile).filter(TorrentFile.issue_id.in_(issue_ids) | TorrentFile.edition_id.in_(edition_ids)).update(
-        {"issue_id": None, "edition_id": None, "manual": False}, synchronize_session=False)
+        {"issue_id": None, "edition_id": None, "manual": False, "status": "indexed", "progress": 0.0}, synchronize_session=False)
     db.query(Grab).filter_by(series_id=series.id).delete()
     db.query(Request).filter_by(series_id=series.id).delete()
     db.query(CollectionEntry).filter(
@@ -499,7 +610,10 @@ def monitor_issues(body: MonitorBody, db: Session = Depends(get_db), _: User = a
     db.query(Issue).filter(Issue.id.in_(body.issue_ids or [-1])).update(
         {"monitored": body.monitored}, synchronize_session=False)
     db.commit()
-    tasks.library_changed()
+    if body.monitored:
+        owners = {row.series_id for row in db.query(Issue.series_id).filter(Issue.id.in_(body.issue_ids or [-1]))}
+        if owners:
+            tasks.library_changed(*owners)
     return {"ok": True}
 
 
@@ -521,7 +635,7 @@ def search_issue_now(issue_id: int, db: Session = Depends(get_db), _: User = adm
 @router.get("/series/{series_id}/releases")
 def series_releases(series_id: int, issue_id: int | None = None, indexers_too: bool = True,
                     db: Session = Depends(get_db), _: User = admin_dep):
-    """Interactive search, torrents only: every release for a series or one issue.
+    """Choose a release, torrents only: every release for a series or one issue.
 
     'local' are ready to grab: files in loaded packs. 'indexer' are torrents found now;
     loading one makes its files appear as local. Suwayomi has its own tab and endpoints.
@@ -554,7 +668,7 @@ def series_releases(series_id: int, issue_id: int | None = None, indexers_too: b
     if indexers_too and db.query(Indexer).filter_by(enabled=True).count():
         releases, indexer_errors = indexers.search(db, indexers.queries(series, issue.number if issue else None))
         errors += indexer_errors
-        loaded = {t.infohash for t in db.query(Torrent)}
+        loaded = {t.infohash for t in db.query(Torrent).filter(Torrent.state != "gone")}
         for r in releases:
             info = indexers.read(series, r.title)
             holds = None  # for one issue: yes, no, or None when the title does not settle it
@@ -566,10 +680,11 @@ def series_releases(series_id: int, issue_id: int | None = None, indexers_too: b
             found.append(indexers.release_dict(r) | {"loaded": r.infohash in loaded, "matches": info is not None,
                                                      "contains": info.label() if info else None, "holds": holds})
         order = {True: 0, None: 1, False: 2}
-        found.sort(key=lambda r: (not r["matches"], order[r["holds"]], -(r["seeders"] or 0)))
+        found.sort(key=lambda r: (not r["matches"], order[r["holds"]], ", colored" in (r["contains"] or ""), -(r["seeders"] or 0)))
         found = found[:150]
     return {"local": local, "indexer": found, "errors": errors,
-            "has_indexers": db.query(Indexer).filter_by(enabled=True).count() > 0}
+            "has_indexers": db.query(Indexer).filter_by(enabled=True).count() > 0,
+            "has_client": bool(settings["qbit_url"])}
 
 
 class GrabBody(BaseModel):
@@ -586,7 +701,7 @@ def grab_release(body: GrabBody, db: Session = Depends(get_db), _: User = admin_
     settings = get_settings(db)
     if db.query(Grab).filter_by(source=body.source, ref=body.ref, status="pending").count():
         raise HTTPException(409, "This release is downloading already")
-    with tasks._lock:
+    with _exclusive():
         if body.source == "pack":
             match = next((c for c in torrent_packs.candidates(db, series) if c.ref == body.ref), None)
             if not match:
@@ -605,27 +720,47 @@ def grab_release(body: GrabBody, db: Session = Depends(get_db), _: User = admin_
 
 @router.get("/wanted")
 def wanted(db: Session = Depends(get_db), _: User = admin_dep):
-    """Monitored issues that are not on disk, by series."""
-    from ..models import SeriesSearch
-
-    out = []
-    for series in db.query(Series).order_by(Series.title):
-        monitored = [i for i in series.issues if i.monitored]
-        if not monitored:
+    """Ticked issues of monitored series that are not on disk, and better formats that could replace files."""
+    missing_rows, upgrade_rows = [], []
+    qb_set = bool(get_settings(db)["qbit_url"])
+    for series in db.query(Series).filter(Series.monitored.is_(True)).order_by(Series.title):
+        ticked = [i for i in series.issues if i.monitored]
+        if not ticked:
             continue
         cov = engine.coverage(db, series)
         pending = engine.coverage(db, series, include_pending=True)
-        missing = [i for i in monitored if cov[i.id] == -1]
-        if not missing:
-            continue
-        missing.sort(key=lambda i: (i.sort is None, i.sort or 0))
-        stamp = db.get(SeriesSearch, series.id)
-        out.append({"series_id": series.id, "title": series.title, "year": series.year, "kind": series.kind,
-                    "missing_count": len(missing), "monitored_count": len(monitored),
-                    "downloading_count": sum(1 for i in missing if pending[i.id] > -1),
-                    "numbers": [i.number for i in missing[:40]],
-                    "last_search": stamp.at.isoformat() if stamp else None})
-    return out
+        head = {"series_id": series.id, "title": series.title, "year": series.year, "kind": series.kind}
+        missing = sorted((i for i in ticked if cov[i.id] == -1), key=lambda i: (i.sort is None, i.sort or 0))
+        if missing:
+            stamp = db.get(SeriesSearch, series.id)
+            missing_rows.append(head | {
+                "missing_count": len(missing), "monitored_count": len(ticked),
+                "downloading_count": sum(1 for i in missing if pending[i.id] > -1),
+                "numbers": [i.number for i in missing[:40]],
+                "last_search": stamp.at.isoformat() if stamp else None})
+        profile = engine.profile_for(db, series)
+        below = [i for i in ticked if -1 < cov[i.id] < profile.rank(profile.cutoff)] if profile.upgrade else []
+        waiting = tasks.upgrades_for(db, series) if qb_set else []
+        if below or waiting:
+            number = {i.id: i for i in series.issues}
+            found = []
+            for u in waiting:
+                inside = sorted((number[i] for i in u["issue_ids"] if i in number), key=lambda i: i.sort or 0)
+                found.append({"title": u["title"], "format": u["format"], "replaces": u["replaces"],
+                              "covers": f"#{inside[0].number}" + (f" to #{inside[-1].number}" if len(inside) > 1 else "")})
+            upgrade_rows.append(head | {
+                "below_count": len(below), "cutoff": profile.cutoff, "available": found,
+                "downloading_count": sum(1 for i in below if pending[i.id] > cov[i.id])})
+    upgrade_rows.sort(key=lambda r: not r["available"])
+    return {"missing": missing_rows, "upgrades": upgrade_rows, "ask": flag(get_settings(db), "ask_before_upgrade"),
+            "recycle": flag(get_settings(db), "recycle_superseded")}
+
+
+@router.post("/series/{series_id}/upgrade")
+def upgrade_series(series_id: int, db: Session = Depends(get_db), _: User = admin_dep):
+    """Start the better releases found for a series, also when CorgArr is set to ask first."""
+    _or_404(db.get(Series, series_id), "Series")
+    return _upstream(tasks.search_now, series_id, None, True)
 
 
 # Editions ------------------------------------------------------------------------
@@ -636,6 +771,16 @@ class EditionBody(BaseModel):
     first_issue: float | None = None  # contents: every issue numbered first..last
     last_issue: float | None = None
     version: str | None = None  # "2-in-1"; left out on an update, the version stays
+
+
+def _set_range(db: Session, edition: Edition, series: Series, first: float | None, last: float | None) -> None:
+    """Set by hand what an edition contains. A range without any issue changes nothing."""
+    if first is None or last is None:
+        return
+    if not any(i.sort is not None and first <= i.sort <= last for i in series.issues):
+        raise HTTPException(422, f"This series has nothing from {first:g} to {last:g}")
+    metadata.set_edition_range(db, edition, series, first, last)
+    edition.by_hand = True
 
 
 class VolumeEnds(BaseModel):
@@ -649,6 +794,12 @@ def set_volume_contents(series_id: int, body: VolumeEnds, db: Session = Depends(
     ends = body.last_chapters
     if not ends or any(b <= a for a, b in zip(ends, ends[1:])):
         raise HTTPException(422, "Give the last chapter of each volume in order, each higher than the one before")
+    known = sorted(i.sort for i in series.issues if i.sort is not None)
+    if not known or ends[-1] > known[-1]:
+        raise HTTPException(422, f"The last known chapter is {known[-1]:g}" if known else "This series has no chapters yet")
+    for before, end in zip([-1.0, *ends], ends):
+        if not any(before < n <= end for n in known):
+            raise HTTPException(422, f"The volume that ends at {end:g} would hold no chapter")
     singles = {e.number: e for e in series.editions if e.format == "volume" and not e.version}
     previous = -1.0
     for n, end in enumerate(ends, 1):
@@ -662,8 +813,9 @@ def set_volume_contents(series_id: int, body: VolumeEnds, db: Session = Depends(
         previous = end
     db.flush()
     combined.fill(db, series)
+    engine.refresh_requests(db, series)
     db.commit()
-    tasks.library_changed()
+    tasks.library_changed(series.id)
     return _series_detail(db, series)
 
 
@@ -675,13 +827,12 @@ def create_edition(series_id: int, body: EditionBody, db: Session = Depends(get_
     edition = Edition(format=body.format, title=body.title, number=body.number, version=(body.version or "").strip() or None)
     series.editions.append(edition)
     db.flush()
-    if body.first_issue is not None and body.last_issue is not None:
-        metadata.set_edition_range(db, edition, series, body.first_issue, body.last_issue)
-        edition.by_hand = True
+    _set_range(db, edition, series, body.first_issue, body.last_issue)
     db.flush()
     combined.fill(db, series)
+    engine.refresh_requests(db, series)
     db.commit()
-    tasks.library_changed()
+    tasks.library_changed(series.id)
     return _series_detail(db, series)
 
 
@@ -691,18 +842,17 @@ def update_edition(edition_id: int, body: EditionBody, db: Session = Depends(get
     if body.format not in FORMATS or body.format == "issue":
         raise HTTPException(422, "Format must be tpb, volume, hardcover or omnibus")
     edition.format, edition.title, edition.number = body.format, body.title, body.number
-    if body.first_issue is not None and body.last_issue is not None:
-        metadata.set_edition_range(db, edition, edition.series, body.first_issue, body.last_issue)
-        edition.by_hand = True
+    _set_range(db, edition, edition.series, body.first_issue, body.last_issue)
     db.flush()
     combined.fill(db, edition.series)
+    engine.refresh_requests(db, edition.series)
     db.commit()
-    tasks.library_changed()
+    tasks.library_changed(edition.series_id)
     return _series_detail(db, edition.series)
 
 
 @router.post("/editions/{edition_id}/to-issue")
-def edition_to_issue(edition_id: int, db: Session = Depends(get_db), _: User = admin_dep):
+def edition_to_issue(edition_id: int, _: User = admin_dep, _l=lock_dep, db: Session = Depends(get_db)):
     """Repair a file that was filed as a collected edition but is a single issue.
 
     The edition's file becomes the issue with the edition's number: it is renamed to the
@@ -722,6 +872,7 @@ def edition_to_issue(edition_id: int, db: Session = Depends(get_db), _: User = a
                   if i.number == edition.number or (target is not None and i.sort == target)), None)
     if not issue:
         raise HTTPException(422, f"This series has no issue {edition.number or '(no number)'}")
+    tasks.halt_all(db, db.query(Grab).filter_by(edition_id=edition.id, status="pending").all())
     files = db.query(LibraryFile).filter_by(edition_id=edition.id, recycled=False).all()
     moves = []
     for f in files:
@@ -740,6 +891,7 @@ def edition_to_issue(edition_id: int, db: Session = Depends(get_db), _: User = a
     db.query(Grab).filter_by(edition_id=edition.id).delete()
     db.query(Request).filter_by(edition_id=edition.id).delete()
     db.query(LibraryFile).filter_by(edition_id=edition.id, recycled=True).delete()
+    metadata.drop_edition(series, edition)
     series.editions.remove(edition)
     log(db, "import", f"'{edition.title}' is now issue {issue.number} of '{series.title}'")
     db.flush()
@@ -749,16 +901,18 @@ def edition_to_issue(edition_id: int, db: Session = Depends(get_db), _: User = a
 
 
 @router.delete("/editions/{edition_id}")
-def delete_edition(edition_id: int, db: Session = Depends(get_db), _: User = admin_dep):
+def delete_edition(edition_id: int, _: User = admin_dep, _l=lock_dep, db: Session = Depends(get_db)):
     edition = _or_404(db.get(Edition, edition_id), "Edition")
     series = edition.series
     if db.query(LibraryFile).filter_by(edition_id=edition.id, recycled=False).count():
         raise HTTPException(409, "This edition has a file in the library")
+    tasks.halt_all(db, db.query(Grab).filter_by(edition_id=edition.id, status="pending").all())
     db.query(TorrentFile).filter_by(edition_id=edition.id).update({"edition_id": None, "manual": True})
     db.query(CollectionEntry).filter_by(edition_id=edition.id).delete()
     db.query(LibraryFile).filter_by(edition_id=edition.id).delete()
     db.query(Grab).filter_by(edition_id=edition.id).delete()
     db.query(Request).filter_by(edition_id=edition.id).delete()
+    metadata.drop_edition(series, edition)
     series.editions.remove(edition)
     db.commit()
     return _series_detail(db, series)
@@ -773,34 +927,71 @@ class RequestBody(BaseModel):
     edition_id: int | None = None
 
 
-def _request(r: Request) -> dict:
-    return {"id": r.id, "user": r.user.username, "series_id": r.series_id, "series": r.series.title,
-            "issue_id": r.issue_id, "edition_id": r.edition_id, "status": r.status, "created": r.created.isoformat()}
+def _request(db: Session, r: Request) -> dict:
+    """A request with what it asks for by name and, once approved, how it is going."""
+    issue = db.get(Issue, r.issue_id) if r.issue_id else None
+    edition = db.get(Edition, r.edition_id) if r.edition_id else None
+    detail = None
+    ids = {issue.id} if issue else set(edition.issue_ids) if edition else {i.id for i in r.series.issues}
+    if r.status == "approved":
+        cov = engine.coverage(db, r.series)
+        pending = engine.coverage(db, r.series, include_pending=True)
+        have = sum(1 for i in ids if cov.get(i, -1) >= 0)
+        busy = sum(1 for i in ids if pending.get(i, -1) > cov.get(i, -1))
+        missing = {i for i in ids if cov.get(i, -1) < 0}
+        detail = {"have": have, "of": len(ids), "downloading": busy,
+                  "looking": missing <= engine.wanted_ids(r.series),  # an admin can have switched that off
+                  # Single issues are on disk and stay: the collected edition itself never comes.
+                  "kept": bool(edition and have == len(ids) and not engine.profile_for(db, r.series).upgrade)}
+    return {"id": r.id, "user": r.user.username, "series_id": r.series_id, "series": r.series.title, "kind": r.series.kind,
+            "issue_id": r.issue_id, "edition_id": r.edition_id, "status": r.status, "created": r.created.isoformat(),
+            "target": f"#{issue.number}" if issue else edition.title if edition else None, "issues": len(ids), "detail": detail}
+
+
+def _same_scope(db: Session, r: Request):
+    return db.query(Request).filter(Request.series_id == r.series_id, Request.issue_id == r.issue_id,
+                                    Request.edition_id == r.edition_id)
 
 
 def _approve(db: Session, req: Request) -> None:
-    """Approving a request monitors what it asks for; the engine does the rest."""
+    """Approving a request ticks what it asks for; the engine does the rest."""
     series = db.get(Series, req.series_id)
+    if not series.monitored:
+        # Ticks from before the series was switched off must not start with this request, except
+        # those of other approved requests. Nor does it say anything about issues to come.
+        keep: set[int] = set()
+        for r in db.query(Request).filter_by(series_id=series.id, status="approved"):
+            edition = db.get(Edition, r.edition_id) if r.edition_id else None
+            keep |= {r.issue_id} if r.issue_id else set(edition.issue_ids) if edition else set()
+        for issue in series.issues:
+            issue.monitored = issue.monitored and issue.id in keep
+        series.monitor_new = False
     if req.issue_id:
         targets = [db.get(Issue, req.issue_id)]
     elif req.edition_id:
         targets = db.query(Issue).filter(Issue.id.in_(db.get(Edition, req.edition_id).issue_ids or [-1])).all()
+        if not targets:
+            raise HTTPException(409, "Set which issues this edition contains first, on the series page")
     else:
         targets = series.issues
-        series.monitored = True
+        series.monitor_new = True
+    series.monitored = True
     for issue in targets:
         issue.monitored = True
     req.status = "approved"
+    for other in _same_scope(db, req).filter(Request.status == "pending"):
+        other.status = "approved"  # others asked for the same thing
     db.flush()
     engine.refresh_requests(db, series)
 
 
 @router.get("/requests")
 def list_requests(db: Session = Depends(get_db), user: User = user_dep):
-    query = db.query(Request).order_by(Request.created.desc())
+    """Own requests, or everybody's for an admin. Those waiting for approval come first."""
+    query = db.query(Request).order_by(Request.status != "pending", Request.created.desc())
     if user.role != "admin":
         query = query.filter_by(user_id=user.id)
-    return [_request(r) for r in query]
+    return [_request(db, r) for r in query]
 
 
 @router.post("/requests")
@@ -808,38 +999,76 @@ def create_request(body: RequestBody, db: Session = Depends(get_db), user: User 
     if body.series_id:
         series = _or_404(db.get(Series, body.series_id), "Series")
     elif body.provider and body.provider_id:
-        series = _create_series(db, body.provider, body.provider_id, monitor=False)
+        try:
+            series = _create_series(db, body.provider, body.provider_id, monitor="none")
+        except HTTPException as exc:
+            if user.role == "admin":
+                raise
+            raise HTTPException(exc.status_code, "This series cannot be requested right now. Try again later, or tell an admin.")
     else:
         raise HTTPException(422, "Give series_id, or provider and provider_id")
+    if body.issue_id and body.edition_id:
+        raise HTTPException(422, "Ask for an issue or an edition, not both")
     if body.issue_id and _or_404(db.get(Issue, body.issue_id), "Issue").series_id != series.id:
         raise HTTPException(422, "Issue is not part of this series")
-    if body.edition_id and _or_404(db.get(Edition, body.edition_id), "Edition").series_id != series.id:
-        raise HTTPException(422, "Edition is not part of this series")
-    req = Request(user_id=user.id, series_id=series.id, issue_id=body.issue_id, edition_id=body.edition_id)
+    if body.edition_id:
+        edition = _or_404(db.get(Edition, body.edition_id), "Edition")
+        if edition.series_id != series.id:
+            raise HTTPException(422, "Edition is not part of this series")
+        if not edition.issue_ids:
+            raise HTTPException(409, "This edition cannot be requested yet: nobody has set which issues it contains")
+    req = Request(user_id=user.id, series_id=series.id, issue_id=body.issue_id, edition_id=body.edition_id, status="pending")
+    mine = _same_scope(db, req).filter(Request.user_id == user.id, Request.status.in_(("pending", "approved"))).first()
+    # What CorgArr looks for already needs no approval. What an admin has switched off since an
+    # approval is theirs to decide again.
+    edition = db.get(Edition, body.edition_id) if body.edition_id else None
+    targets = {body.issue_id} if body.issue_id else set(edition.issue_ids) if edition else {i.id for i in series.issues}
+    cov = engine.coverage(db, series)
+    accepted = bool(targets) and {i for i in targets if cov.get(i, -1) == -1} <= engine.wanted_ids(series)
+    if mine and (mine.status == "pending" or accepted):
+        return _request(db, mine)
+    # Asking again reuses the old request, so there is one per person and thing.
+    again = mine or _same_scope(db, req).filter(Request.user_id == user.id, Request.status == "denied").first()
+    if again:
+        req = again
+        req.status, req.created = "pending", naive_now()
     db.add(req)
     db.flush()
     if user.role == "admin" or flag(get_settings(db), "auto_approve"):
         _approve(db, req)
+    elif accepted:
+        req.status = "approved"
+        db.flush()
+        engine.refresh_requests(db, series)
+    else:
+        engine.refresh_requests(db, series)  # it may be on disk already
     log(db, "request", f"{user.username} requested '{series.title}'")
     db.commit()
-    if req.status != "pending":
-        tasks.library_changed()
-    return _request(req)
+    if req.status == "approved":
+        tasks.library_changed(series.id)
+    return _request(db, req)
 
 
 @router.post("/requests/{request_id}/{action}")
 def decide_request(request_id: int, action: str, db: Session = Depends(get_db), _: User = admin_dep):
     req = _or_404(db.get(Request, request_id), "Request")
     if action == "approve":
+        if req.status not in ("pending", "denied"):
+            raise HTTPException(409, "This request is approved already")
+        if req.status == "denied" and _same_scope(db, req).filter(
+                Request.user_id == req.user_id, Request.status.in_(("pending", "approved"))).count():
+            raise HTTPException(409, f"{req.user.username} has asked for this again since; decide on that request")
         _approve(db, req)
     elif action == "deny":
+        if req.status != "pending":
+            raise HTTPException(409, "Only a waiting request can be denied. To stop an approved one, change the series' monitoring.")
         req.status = "denied"
     else:
         raise HTTPException(404, "Unknown action")
     db.commit()
-    if action == "approve":
-        tasks.library_changed()
-    return _request(req)
+    if req.status == "approved":
+        tasks.library_changed(req.series_id)
+    return _request(db, req)
 
 
 # Torrent packs ---------------------------------------------------------------------
@@ -857,6 +1086,7 @@ def _pack(db: Session, t: Torrent) -> dict:
         "added": t.added.isoformat(), "file_count": files.count(),
         "matched": files.filter(TorrentFile.issue_id.isnot(None) | TorrentFile.edition_id.isnot(None)).count(),
         "selected": files.filter(TorrentFile.status != "indexed").count(),
+        "running": files.filter(TorrentFile.status == "selected").count(),
     }
 
 
@@ -866,10 +1096,10 @@ def list_packs(db: Session = Depends(get_db), _: User = admin_dep):
 
 
 @router.post("/packs")
-async def add_pack(magnet: str | None = Form(default=None), file: UploadFile | None = File(default=None),
+def add_pack(magnet: str | None = Form(default=None), file: UploadFile | None = File(default=None),
                    db: Session = Depends(get_db), _: User = admin_dep):
     """Load a pack into qBittorrent from a magnet link or an uploaded .torrent. Nothing downloads yet."""
-    data = await file.read() if file else None
+    data = file.file.read() if file else None
     if not data and not (magnet or "").startswith("magnet:"):
         raise HTTPException(422, "Give a magnet link or a .torrent file")
     category = get_settings(db)["qbit_category"]
@@ -911,7 +1141,7 @@ class MatchBody(BaseModel):
 
 
 @router.put("/packs/files/{file_id}/match")
-def set_match(file_id: int, body: MatchBody, db: Session = Depends(get_db), _: User = admin_dep):
+def set_match(file_id: int, body: MatchBody, _: User = admin_dep, _l=lock_dep, db: Session = Depends(get_db)):
     """Set or clear a file's match by hand."""
     tf = _or_404(db.get(TorrentFile, file_id), "File")
     if body.issue_id and body.edition_id:
@@ -920,19 +1150,29 @@ def set_match(file_id: int, body: MatchBody, db: Session = Depends(get_db), _: U
         _or_404(db.get(Issue, body.issue_id), "Issue")
     if body.edition_id:
         _or_404(db.get(Edition, body.edition_id), "Edition")
+    if tf.status == "imported":
+        raise HTTPException(409, "This file is in the library already. Correct it on the series page, or remove it there first.")
     tf.issue_id, tf.edition_id, tf.manual = body.issue_id, body.edition_id, True
+    owner = db.get(Issue, body.issue_id) if body.issue_id else db.get(Edition, body.edition_id) if body.edition_id else None
+    for g in db.query(Grab).filter(Grab.source == "pack", Grab.ref == str(tf.id), Grab.status != "done").all():
+        if owner:  # a download under way is filed by the new match
+            g.series_id, g.issue_id, g.edition_id = owner.series_id, body.issue_id, body.edition_id
+            g.format = "issue" if body.issue_id else owner.format
+        else:
+            tasks._halt(db, g)
+            db.delete(g)
     db.commit()
     tasks.library_changed()
     return {"ok": True}
 
 
 @router.delete("/packs/{pack_id}")
-def delete_pack(pack_id: int, db: Session = Depends(get_db), _: User = admin_dep):
-    """Forget a pack. The torrent and its data stay in qBittorrent."""
+def delete_pack(pack_id: int, _: User = admin_dep, _l=lock_dep, db: Session = Depends(get_db)):
+    """Forget a pack. The torrent and its data stay in qBittorrent; running downloads from it stop."""
     torrent = _or_404(db.get(Torrent, pack_id), "Pack")
     ids = [str(f.id) for f in torrent.files]
-    db.query(Grab).filter(Grab.source == "pack", Grab.status == "pending", Grab.ref.in_(ids or ["-"])).delete(
-        synchronize_session=False)
+    tasks.halt_all(db, db.query(Grab).filter(Grab.source == "pack", Grab.status == "pending", Grab.ref.in_(ids or ["-"])).all())
+    torrent_packs.forget_grabs(db, torrent)
     db.delete(torrent)
     db.commit()
     return {"ok": True}
@@ -1027,6 +1267,7 @@ def _chapters(db: Session, series: Series) -> list[dict]:
     sw = _sw(db)
     by_sort = {i.sort: i for i in series.issues if i.sort is not None}
     cov = engine.coverage(db, series)
+    coming = engine.coverage(db, series, include_pending=True)
     busy = {g.ref for g in db.query(Grab).filter_by(source="suwayomi", status="pending", series_id=series.id)}
     rows, seen = [], set()
     for ch in sorted(_upstream(sw.fetch_chapters, series.suwayomi_manga_id), key=lambda c: (c["chapterNumber"], c["sourceOrder"])):
@@ -1038,6 +1279,7 @@ def _chapters(db: Session, series: Series) -> list[dict]:
             "chapter_id": ch["id"], "name": ch["name"], "number": ch["chapterNumber"], "scanlator": ch.get("scanlator"),
             "issue_id": issue.id if issue else None, "issue_number": issue.number if issue else None,
             "have": bool(issue) and cov.get(issue.id, -1) >= 0, "downloading": str(ch["id"]) in busy, "duplicate": duplicate,
+            "coming": bool(issue) and coming.get(issue.id, -1) > cov.get(issue.id, -1),
         })
     return rows
 
@@ -1060,10 +1302,10 @@ def sw_download(series_id: int, body: ChapterDownload, db: Session = Depends(get
     series = _or_404(db.get(Series, series_id), "Series")
     if not series.suwayomi_manga_id:
         raise HTTPException(422, "Link a Suwayomi source first")
-    with tasks._lock:
+    with _exclusive():
         rows = _chapters(db, series)
         if body.chapter_ids is None:
-            chosen = [r for r in rows if r["issue_id"] and not r["have"] and not r["duplicate"]]
+            chosen = [r for r in rows if r["issue_id"] and not r["have"] and not r["duplicate"] and not r["coming"]]
         else:
             chosen = [r for r in rows if r["chapter_id"] in set(body.chapter_ids)]
             if any(not r["issue_id"] for r in chosen):
@@ -1096,11 +1338,11 @@ def import_folders(db: Session = Depends(get_db), _: User = admin_dep):
 
 @router.get("/import/suggest")
 def import_suggest(title: str, kind: str = "comic", year: int | None = None,
-                   db: Session = Depends(get_db), _: User = admin_dep):
+                   db: Session = Depends(get_db), user: User = admin_dep):
     """Metadata matches for a folder, best first: same name, then closest first year."""
     # File names often carry curly quotes ("Li\u2019l"); metadata sites index the straight ones.
     title = title.translate({0x2019: "'", 0x2018: "'", 0x201C: '"', 0x201D: '"'})
-    found = search(q=title, kind=kind, db=db)
+    found = search(q=title, kind=kind, db=db, user=user)
     want = set(normalize(title).split())
 
     def score(r: dict) -> tuple:
@@ -1133,7 +1375,8 @@ def import_row(body: ImportBody, db: Session = Depends(get_db), _: User = admin_
     if body.series_id:
         series = _or_404(db.get(Series, body.series_id), "Series")
     elif body.provider and body.provider_id:
-        series = _create_series(db, body.provider, body.provider_id, monitor=False)
+        # A preview shows what would happen; it must not add the series.
+        series = _create_series(db, body.provider, body.provider_id, monitor="none", commit=not body.dry_run)
     else:
         raise HTTPException(422, "Give series_id, or provider and provider_id")
     try:
@@ -1142,9 +1385,11 @@ def import_row(body: ImportBody, db: Session = Depends(get_db), _: User = admin_
         result = library_import.run(db, series, folder, body.key, body.dry_run, to_cbz, body.as_issues)
     except ValueError as exc:
         raise HTTPException(422, str(exc))
-    if not body.dry_run:
+    if body.dry_run:
+        db.rollback()
+    else:
         if body.monitor:
-            series.monitored = True
+            series.monitored = series.monitor_new = True
             for issue in series.issues:
                 issue.monitored = True
             db.commit()
@@ -1339,8 +1584,9 @@ def collection_cbl(collection_id: int, db: Session = Depends(get_db), _: User = 
            'xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">\n'
            f"  <Name>{escape(collection.name)}</Name>\n  <Books>\n" + "\n".join(books) + "\n  </Books>\n  <Matchers />\n</ReadingList>\n")
     safe = "".join(ch if ch.isalnum() or ch in " -_" else "_" for ch in collection.name).strip() or "collection"
+    plain = safe if safe.isascii() else "collection"  # headers are Latin-1; browsers read the second form
     return Response(xml, media_type="application/xml",
-                    headers={"Content-Disposition": f'attachment; filename="{safe}.cbl"'})
+                    headers={"Content-Disposition": f"attachment; filename=\"{plain}.cbl\"; filename*=UTF-8''{quote(safe)}.cbl"})
 
 
 # Indexers ----------------------------------------------------------------------------
@@ -1421,7 +1667,7 @@ def test_indexer(indexer_id: int, db: Session = Depends(get_db), _: User = admin
 @router.get("/indexers/search")
 def search_indexers(q: str, db: Session = Depends(get_db), _: User = admin_dep):
     found, errors = indexers.search(db, q)
-    loaded = {t.infohash for t in db.query(Torrent)}
+    loaded = {t.infohash for t in db.query(Torrent).filter(Torrent.state != "gone")}
     return {"results": [indexers.release_dict(r) | {"loaded": r.infohash in loaded} for r in found[:150]], "errors": errors}
 
 
@@ -1442,37 +1688,91 @@ def load_release(body: LoadBody, db: Session = Depends(get_db), _: User = admin_
 
 # Queue, history, tasks -----------------------------------------------------------------
 @router.get("/queue")
-def queue(db: Session = Depends(get_db), _: User = user_dep):
-    rows = db.query(Grab).order_by(Grab.created.desc()).limit(200)
-    return [{"id": g.id, "source": g.source, "title": g.title, "format": g.format, "status": g.status,
-             "progress": g.progress, "error": g.error, "created": g.created.isoformat()} for g in rows]
+def queue(db: Session = Depends(get_db), _: User = admin_dep):
+    """Downloads under way or failed. Finished ones are in History."""
+    rows = db.query(Grab).filter(Grab.status.in_(("pending", "failed"))).order_by(Grab.status, Grab.created.desc()).limit(500).all()
+    day_ago = naive_now() - timedelta(days=1)
+    out = []
+    for g in rows:
+        issue = db.get(Issue, g.issue_id) if g.issue_id else None
+        edition = db.get(Edition, g.edition_id) if g.edition_id else None
+        series = db.get(Series, g.series_id)
+        out.append({"id": g.id, "source": g.source, "title": g.title, "format": g.format, "status": g.status,
+                    "progress": g.progress, "error": g.error, "created": g.created.isoformat(),
+                    "series_id": g.series_id, "series": series.title if series else None,
+                    "target": f"#{issue.number}" if issue else edition.title if edition else None,
+                    "issues": 1 if issue else len(edition.issue_ids) if edition else 0,
+                    "stuck": g.status == "pending" and g.moved is not None and g.moved < day_ago})
+    return out
 
 
-@router.post("/queue/{grab_id}/retry")
-def retry_grab(grab_id: int, db: Session = Depends(get_db), _: User = admin_dep):
-    """Drop a failed download so the next search can pick the release again."""
+def _grab_or_404(db: Session, grab_id: int, *states: str) -> Grab:
     g = _or_404(db.get(Grab, grab_id), "Download")
-    if g.status != "failed":
-        raise HTTPException(409, "Only failed downloads can be retried")
-    if g.source == "pack" and (tf := db.get(TorrentFile, int(g.ref))):
-        tf.status = "indexed"
-    db.delete(g)
+    if g.status not in states:
+        raise HTTPException(409, "This download has changed since the page was loaded")
+    return g
+
+
+@router.post("/queue/retry-failed")
+def retry_failed(_: User = admin_dep):
+    return _upstream(tasks.retry_all)
+
+
+@router.post("/queue/{grab_id}/{action}")
+def queue_action(grab_id: int, action: str, db: Session = Depends(get_db), _: User = admin_dep):
+    """retry: the same release again. block: never this release, look for another. stop: give up on it."""
+    if action == "retry":
+        _grab_or_404(db, grab_id, "failed")
+        _upstream(tasks.retry_grab, grab_id)
+        return {"ok": True}
+    if action == "block":
+        _grab_or_404(db, grab_id, "failed", "pending")
+        return _upstream(tasks.block_grab, grab_id)
+    if action == "stop":
+        _grab_or_404(db, grab_id, "failed", "pending")
+        _upstream(tasks.stop_grab, grab_id)
+        return {"ok": True}
+    raise HTTPException(404, "Unknown action")
+
+
+@router.get("/blocked")
+def list_blocked(db: Session = Depends(get_db), _: User = admin_dep):
+    titles = {s.id: s.title for s in db.query(Series)}
+    return [{"id": b.id, "title": b.title, "source": b.source, "reason": b.reason, "series_id": b.series_id if b.series_id in titles else None,
+             "series": titles.get(b.series_id), "created": b.created.isoformat()} for b in db.query(Blocked).order_by(Blocked.id.desc())]
+
+
+@router.delete("/blocked/{blocked_id}")
+def unblock(blocked_id: int, db: Session = Depends(get_db), _: User = admin_dep):
+    b = _or_404(db.get(Blocked, blocked_id), "Entry")
+    series_id = b.series_id
+    db.delete(b)
     db.commit()
-    tasks.library_changed()
+    if series_id:
+        tasks.library_changed(series_id)
     return {"ok": True}
 
 
+@router.get("/notices")
+def get_notices(db: Session = Depends(get_db), _: User = admin_dep):
+    return notice_board.summary(db)
+
+
 @router.get("/history")
-def history(db: Session = Depends(get_db), _: User = admin_dep):
-    rows = db.query(History).order_by(History.id.desc()).limit(200)
+def history(event: str | None = None, db: Session = Depends(get_db), _: User = admin_dep):
+    query = db.query(History).order_by(History.id.desc())
+    rows = (query.filter_by(event=event) if event else query).limit(200)
     return [{"id": h.id, "at": h.at.isoformat(), "event": h.event, "message": h.message} for h in rows]
+
+
+@router.get("/tasks")
+def job_states(_: User = admin_dep):
+    return tasks.jobs
 
 
 @router.post("/tasks/{name}")
 def run_task(name: str, _: User = admin_dep):
-    if name not in tasks.TASKS:
+    """Start a job in the background; GET /tasks tells how it is going."""
+    if name not in tasks.JOBS:
         raise HTTPException(404, "Unknown task")
-    try:
-        return {"result": tasks.TASKS[name]()}
-    except ValueError as exc:  # the library share is offline
-        raise HTTPException(409, str(exc))
+    return tasks.start_job(name)

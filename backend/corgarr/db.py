@@ -1,4 +1,4 @@
-from sqlalchemy import create_engine, inspect, text
+from sqlalchemy import create_engine, event, inspect, text
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -13,16 +13,34 @@ SessionLocal = sessionmaker(autoflush=False, expire_on_commit=False)
 def init_engine(url: str):
     kwargs = {}
     if url.startswith("sqlite"):
-        kwargs["connect_args"] = {"check_same_thread": False}
+        kwargs["connect_args"] = {"check_same_thread": False, "timeout": 30}
         if ":memory:" in url:
             kwargs["poolclass"] = StaticPool
     engine = create_engine(url, **kwargs)
+    if url.startswith("sqlite") and ":memory:" not in url:
+        @event.listens_for(engine, "connect")
+        def _wal(connection, _record):  # pages can be read while a job writes
+            connection.execute("PRAGMA journal_mode=WAL")
+
     SessionLocal.configure(bind=engine)
     from . import models  # noqa: F401  registers tables
 
     Base.metadata.create_all(engine)
     _add_missing_columns(engine)
+    _upgrade_monitoring(engine)
     return engine
+
+
+def _upgrade_monitoring(engine) -> None:
+    """The series switch used to be a summary of its issues; now nothing is searched while it is off.
+
+    Series from before keep doing what they did: one with ticked issues is switched on.
+    """
+    with engine.begin() as connection:
+        connection.execute(text(
+            "UPDATE series SET monitor_new = monitored, monitored = CASE WHEN monitored OR EXISTS "
+            "(SELECT 1 FROM issues WHERE issues.series_id = series.id AND issues.monitored) THEN 1 ELSE 0 END "
+            "WHERE monitor_new IS NULL"))
 
 
 def _add_missing_columns(engine) -> None:

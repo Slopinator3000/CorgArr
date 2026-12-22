@@ -17,7 +17,11 @@ JUNK = {"thumbs.db", ".ds_store", "desktop.ini"}
 
 
 class ConvertError(RuntimeError):
-    pass
+    """The file could not be brought in. The cause may be here: no tool, a full disk."""
+
+
+class Damaged(ConvertError):
+    """The file itself is bad: another release is needed."""
 
 
 def is_archive(path: Path) -> bool:
@@ -88,8 +92,10 @@ def _extract(src: Path, work: Path) -> tuple[Path, list[str]]:
         count = sum(1 for p in out.rglob("*") if p.is_file())
         if count > most:
             best, most = out, count
+    if shutil.disk_usage(work).free < max(src.stat().st_size, 50_000_000):
+        raise ConvertError("Not enough free space to unpack the file")
     if best is None or most <= 0:
-        raise ConvertError("Could not extract: " + "; ".join(errors)[:400])
+        raise Damaged("Could not extract: " + "; ".join(errors)[:400])
     return best, errors
 
 
@@ -128,13 +134,13 @@ def _confirm_pages(src: Path, root: Path, errors: list[str]) -> None:
     why = "; ".join(errors)[:300]
     listed = _listing(src)
     if listed is None:
-        raise ConvertError(f"Could not extract: {why}")
+        raise Damaged(f"Could not extract: {why}")
     for name in listed:
         if Path(name).suffix.lower() not in IMAGES or "__MACOSX" in name:
             continue
         page = root / name
         if not page.is_file():
-            raise ConvertError(f"Page {Path(name).name} could not be extracted: the archive is damaged ({why})")
+            raise Damaged(f"Page {Path(name).name} could not be extracted: the archive is damaged ({why})")
 
 
 def _pages(root: Path) -> list[Path]:
@@ -146,11 +152,11 @@ def _pages(root: Path) -> list[Path]:
         if path.suffix.lower() in IMAGES:
             # Extraction tools do not always notice bad data, so every page is read in full.
             if path.stat().st_size == 0 or not _decodes(path):
-                raise ConvertError(f"Page {path.name} is damaged in the archive")
+                raise Damaged(f"Page {path.name} is damaged in the archive")
             images += 1
         keep.append(path)
     if images == 0:
-        raise ConvertError("The archive holds no page images")
+        raise Damaged("The archive holds no page images")
     return keep
 
 
@@ -196,10 +202,12 @@ def check_zip(path: Path) -> None:
         with zipfile.ZipFile(path) as z:
             bad = z.testzip()
             if bad:
-                raise ConvertError(f"Damaged archive: bad data at {bad}")
+                raise Damaged(f"Damaged archive: bad data at {bad}")
             if not any(Path(n).suffix.lower() in IMAGES for n in z.namelist()):
-                raise ConvertError("The archive holds no page images")
-    except (OSError, RuntimeError, NotImplementedError, zipfile.BadZipFile, zlib.error) as exc:
-        if isinstance(exc, ConvertError):
-            raise
-        raise ConvertError(f"Damaged archive: {exc}")
+                raise Damaged("The archive holds no page images")
+    except ConvertError:
+        raise
+    except (RuntimeError, NotImplementedError, EOFError, zipfile.BadZipFile, zlib.error) as exc:
+        raise Damaged(f"Damaged archive: {exc}")
+    except OSError as exc:
+        raise ConvertError(f"Could not read the file: {exc.strerror or exc}")

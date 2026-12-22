@@ -22,7 +22,7 @@ class FakeProvider(Provider):
 @pytest.fixture()
 def client(db, monkeypatch):
     monkeypatch.setattr(metadata, "providers", lambda settings: {"fake": FakeProvider()})
-    monkeypatch.setattr(tasks, "library_changed", lambda: None)
+    monkeypatch.setattr(tasks, "library_changed", lambda *ids: None)
     return TestClient(app)
 
 
@@ -157,7 +157,7 @@ def test_interactive_search_lists_releases_and_grabs_by_hand(client, db, tmp_pat
     from test_packs import NAMES, TORRENT
 
     _admin(client)
-    detail = client.post("/api/series", json={"provider": "fake", "provider_id": "7", "monitor": False}).json()
+    detail = client.post("/api/series", json={"provider": "fake", "provider_id": "7", "monitor": "none"}).json()
     sid = detail["id"]
     qb = FakeQBit(tmp_path / "dl", NAMES)
     torrent_packs.add_pack(db, qb, "corgarr", torrent=TORRENT)
@@ -166,7 +166,7 @@ def test_interactive_search_lists_releases_and_grabs_by_hand(client, db, tmp_pat
     monkeypatch.setattr(qbittorrent, "from_settings", lambda settings: qb)
 
     # Nothing is monitored, so nothing is wanted...
-    assert client.get("/api/wanted").json() == []
+    assert client.get("/api/wanted").json()["missing"] == []
     # ...but interactive search still shows what could be grabbed: six singles and the TPB.
     found = client.get(f"/api/series/{sid}/releases").json()
     assert found["indexer"] == [] and found["has_indexers"] is False
@@ -193,8 +193,8 @@ def test_interactive_search_lists_releases_and_grabs_by_hand(client, db, tmp_pat
     assert NAMES[4] in [r["name"] for r in qb.rows if r["priority"] > 0]
 
     # Monitoring the series makes the rest wanted; the series search grabs what is left.
-    client.patch(f"/api/series/{sid}", json={"monitored": True})
-    wanted = client.get("/api/wanted").json()[0]
+    client.patch(f"/api/series/{sid}", json={"monitored": True, "set_issues": "all"})
+    wanted = client.get("/api/wanted").json()["missing"][0]
     assert wanted["missing_count"] == 6 and wanted["downloading_count"] == 2
     result = client.post(f"/api/series/{sid}/search").json()
     assert result["grabbed"] >= 3 and result["still_missing"] == 0
@@ -226,7 +226,7 @@ def test_suwayomi_sources_have_a_kind_and_chapters_download(client, monkeypatch)
     assert [s["id"] for s in client.get("/api/suwayomi/sources", params={"kind": "manga"}).json()] == ["11"]
     assert client.put("/api/suwayomi/sources/11/kind", json={"kind": "anime"}).status_code == 422
 
-    sid = client.post("/api/series", json={"provider": "fake", "provider_id": "7", "monitor": False}).json()["id"]
+    sid = client.post("/api/series", json={"provider": "fake", "provider_id": "7", "monitor": "none"}).json()["id"]
     assert client.get(f"/api/series/{sid}/suwayomi/chapters").json() == {"linked": False, "chapters": []}
     client.patch(f"/api/series/{sid}", json={"suwayomi_manga_id": 5})
     chapters = client.get(f"/api/series/{sid}/suwayomi/chapters").json()["chapters"]
@@ -347,7 +347,7 @@ def test_nyaa_is_recognised_however_it_is_pasted(client):
 
 def test_all_volume_contents_in_one_go(client):
     _admin(client)
-    sid = client.post("/api/series", json={"provider": "fake", "provider_id": "7", "monitor": False}).json()["id"]
+    sid = client.post("/api/series", json={"provider": "fake", "provider_id": "7", "monitor": "none"}).json()["id"]
     client.post(f"/api/series/{sid}/editions", json={"format": "omnibus", "title": "Vol. 1 (2-in-1)", "number": "1", "version": "2-in-1"})
     got = client.post(f"/api/series/{sid}/editions/contents", json={"last_chapters": [2, 4, 6]}).json()
     number = {i["id"]: i["number"] for i in got["issues"]}

@@ -232,7 +232,7 @@ def test_auto_search_takes_the_release_that_holds_the_missing_issue(db, saga, tm
         indexers.Release(1, "n", "d", "Saga v02-04 (Digital)", seeders=99),  # contents of those volumes unknown
     ]
     monkeypatch.setattr(indexers, "search", lambda db, q: (asked.append(q), (releases, []))[1])
-    monkeypatch.setattr(indexers, "load", lambda db, qb, category, release: picked.append(release.guid))
+    monkeypatch.setattr(indexers, "load", lambda db, qb, category, release: (picked.append(release.guid), Torrent(infohash="x"))[1])
     eleven = next(i.id for i in saga.issues if i.number == "11")
     assert indexers.auto_search(db, None, "corgarr", saga, force=True, missing={eleven}, issue_number="11") == 1
     assert picked == ["b"] and asked == [["Saga 11", "Saga"]]

@@ -4,17 +4,13 @@ import time
 
 import httpx
 
-from .base import USER_AGENT, IssueData, Provider, SeriesData, SeriesResult
+from .base import USER_AGENT, IssueData, Provider, RateLimited, SeriesData, SeriesResult
 
 BASE = "https://comicvine.gamespot.com/api"
 
 
 def _strip_html(text: str | None) -> str | None:
     return re.sub(r"<[^>]+>", "", text).strip() if text else None
-
-
-class RateLimited(RuntimeError):
-    pass
 
 
 # ComicVine allows about 200 requests an hour per kind of request and blocks keys that
@@ -107,6 +103,15 @@ class ComicVine(Provider):
                 cover_url=(issue.get("image") or {}).get("medium_url"),
             ))
         return {"New comics this fortnight": out[:24]}
+
+    def counts(self, provider_ids: list[str]) -> dict[str, int]:
+        """Issue counts, a hundred series to a request."""
+        out: dict[str, int] = {}
+        for start in range(0, len(provider_ids), 100):
+            body = self._get("volumes", filter="id:" + "|".join(provider_ids[start:start + 100]), limit=100,
+                             field_list="id,count_of_issues")
+            out.update({str(v["id"]): v.get("count_of_issues") for v in body["results"]})
+        return out
 
     def fetch(self, provider_id: str) -> SeriesData:
         volume = self._get(f"volume/4050-{provider_id}")["results"]

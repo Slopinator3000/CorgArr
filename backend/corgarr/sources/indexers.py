@@ -11,8 +11,9 @@ import httpx
 from defusedxml import ElementTree
 from sqlalchemy.orm import Session
 
-from ..models import Indexer, IndexerSeen, Series, SeriesSearch, log, now, sort_key
+from ..models import Indexer, IndexerSeen, Series, SeriesSearch, Torrent, log, now, sort_key
 from ..parsing import release as release_names
+from ..parsing.matcher import is_annual
 from ..util import safe_error
 from . import torrent_packs
 from .qbittorrent import QBit
@@ -28,6 +29,7 @@ NYAA_TRACKERS = [
 USER_AGENT = "CorgArr/0.1"
 SEARCH_EVERY_HOURS = 12
 NYAA_FEED_SIZE = 75  # entries nyaa puts in one feed
+MAX_FRUITLESS = 4  # after this many packs that gave nothing, only a person can load more
 MAX_AUTO_LOADS = 2  # torrents loaded per series per automatic search
 
 
@@ -117,7 +119,7 @@ def parse_nyaa(xml: bytes, indexer: Indexer) -> list[Release]:
 
 
 def search_one(indexer: Indexer, query: str, transport=None) -> list[Release]:
-    with httpx.Client(timeout=45, headers={"User-Agent": USER_AGENT}, transport=transport, follow_redirects=True) as http:
+    with httpx.Client(timeout=20, headers={"User-Agent": USER_AGENT}, transport=transport, follow_redirects=True) as http:
         if indexer.kind == "nyaa":
             params = {"page": "rss", "q": query, "c": indexer.categories or "3_1", "f": "0"}
             r = http.get(indexer.url.strip().rstrip("/") + "/", params=params)
@@ -163,7 +165,7 @@ def resolve(release: Release, transport=None) -> tuple[str | None, bytes | None]
     if release.magnet:
         return release.magnet, None
     url = release.link
-    with httpx.Client(timeout=45, headers={"User-Agent": USER_AGENT}, transport=transport) as http:
+    with httpx.Client(timeout=20, headers={"User-Agent": USER_AGENT}, transport=transport) as http:
         for _ in range(5):
             if not url:
                 break
@@ -195,7 +197,9 @@ def title_matches(series_title: str, release_title: str) -> bool:
 
 def read(series: Series, title: str) -> "release_names.ReleaseInfo | None":
     """What a release holds of this very series: the right name and, for comics, the right run."""
-    info = release_names.read(series.title, title)
+    if is_annual(title) != is_annual(series.title):
+        return None
+    info = release_names.read(series.title, title, series.names[1:])
     years = [int(y) for y in re.findall(r"(?<!\d)(?:19[3-9]\d|20\d\d)(?!\d)", " ".join(re.findall(r"[(\[]([^)\]]*)", title)))]
     if info and years and series.year:
         if max(years) < series.year - 1:
@@ -208,65 +212,115 @@ def read(series: Series, title: str) -> "release_names.ReleaseInfo | None":
 def queries(series: Series, issue_number: str | None = None) -> list[str]:
     """What to ask the indexers. Packs are titled by range, so one issue is also looked for by series."""
     title = release_names.search_text(series.title)
-    return [f"{title} {issue_number}", title] if issue_number else [title]
+    texts = [f"{title} {issue_number}", title] if issue_number else [title]
+    # Manga is also released under its Japanese name alone.
+    other = next((release_names.search_text(n) for n in series.names[1:]), None)
+    return texts + ([other] if other and other.lower() != title.lower() else [])
 
 
 def issues_in(series: Series, info: "release_names.ReleaseInfo") -> set[int]:
     """Issues of the series a release holds, as far as its title and the known editions tell."""
-    if info.whole_series:
+    if info.whole_series and not (series.kind == "manga" and (info.special or info.omnibus)):
         return {i.id for i in series.issues}
     out = {i.id for i in series.issues if info.has_chapter(i.sort)}
     for edition in series.editions:
         if (edition.format == "omnibus") != info.omnibus or (info.version and info.version != edition.version):
             continue
+        if series.kind == "manga" and (edition.format == "hardcover") != info.special and not info.omnibus:
+            continue  # deluxe volume 1 is not volume 1
         if info.has_volume(sort_key(edition.number)):
             out.update(edition.issue_ids)
     return out
 
 
+def _acceptable(series: Series, release: Release, info: "release_names.ReleaseInfo") -> bool:
+    """Whether the automatic search may load it. A person can load anything."""
+    if release.seeders == 0:
+        return False
+    if release_names.other_language(release.title):
+        return False
+    if series.kind != "manga":
+        return True
+    if info.colored and not release_names.COLORED.search(series.title):
+        return False  # another edition: a choice, not a replacement
+    books = sum(b - a + 1 for a, b in info.volumes)
+    return not (books and release.size and release.size / books < torrent_packs.SMALLEST_VOLUME)  # a novel by the same name
+
+
+def _best(series: Series, options: list, left: set[int]):
+    """The release to load next.
+
+    First how much it holds of what is missing: releases within a tenth of the most count as
+    equal. Then the format the profile likes better, the better source, and the seeders.
+    """
+    most = max(len(holds & left) for _, holds, _ in options)
+
+    def key(option):
+        release, holds, info = option
+        good = release_names.quality(release.title) if series.kind == "manga" else ()
+        return (len(holds & left) >= most * 0.9, (release.seeders or 0) >= 3, bool(info.volumes) and series.kind == "manga",
+                good, len(holds & left), release.seeders or 0)
+
+    return max(options, key=key)
+
+
+def fruitless(db: Session, series: Series) -> int:
+    """Packs an automatic search loaded for this series that never gave it a file."""
+    return sum(1 for t in db.query(Torrent).filter_by(for_series=series.id, state="indexed")
+               if all(f.status == "indexed" for f in t.files))
+
+
+def due(db: Session, series: Series, force: bool = False) -> bool:
+    """Whether the indexers may be asked for this series now. The schedule asks at most twice a day."""
+    if not db.query(Indexer).filter_by(enabled=True).count():
+        return False
+    stamp = db.get(SeriesSearch, series.id)
+    recent = stamp and (now().replace(tzinfo=None) - stamp.at.replace(tzinfo=None)).total_seconds() < SEARCH_EVERY_HOURS * 3600
+    return force or not (recent or fruitless(db, series) >= MAX_FRUITLESS)
+
+
 def auto_search(db: Session, qb: QBit, category: str, series: Series, force: bool = False,
-                missing: set[int] | None = None, issue_number: str | None = None) -> int:
+                missing: set[int] | None = None, issue_number: str | None = None,
+                for_issue: int | None = None, found: tuple[list[Release], list[str]] | None = None) -> int:
     """Look for packs that hold missing issues of a series.
 
     The scheduled search runs at most twice a day per series. force is a search the user
     asked for: it runs now. missing: issue ids to find (default: all). issue_number also
-    looks for a release of that one issue.
+    looks for a release of that one issue. found: what search() returned, when it ran already.
     """
-    if not db.query(Indexer).filter_by(enabled=True).count():
+    if not due(db, series, force):
         return 0
     stamp = db.get(SeriesSearch, series.id)
-    recent = stamp and (now().replace(tzinfo=None) - stamp.at.replace(tzinfo=None)).total_seconds() < SEARCH_EVERY_HOURS * 3600
-    if recent and not force:
-        return 0
     if stamp:
         stamp.at = now()
     else:
         db.add(SeriesSearch(series_id=series.id, at=now()))
-    releases, errors = search(db, queries(series, issue_number))
+    releases, errors = found or search(db, queries(series, issue_number))
     for message in errors:
         log(db, "error", f"Indexer search failed: {message}")
     left = {i.id for i in series.issues} if missing is None else set(missing)
     options = []
     for release in releases:
         info = read(series, release.title)
-        if info and release.seeders != 0 and not db.get(IndexerSeen, release.guid[:512]):
-            options.append((release, issues_in(series, info)))
+        if info and _acceptable(series, release, info) and not db.get(IndexerSeen, release.guid[:512]):
+            options.append((release, issues_in(series, info), info))
     loaded = 0
     while options and left and loaded < MAX_AUTO_LOADS:
-        # The release that holds the most missing issues; the better seeded one on a tie.
-        best = max(options, key=lambda o: (len(o[1] & left), o[0].seeders or 0))
+        best = _best(series, options, left)
         options.remove(best)
-        release, holds = best
+        release, holds, _ = best
         if not holds & left:
             break
         try:
-            load(db, qb, category, release)
+            torrent = load(db, qb, category, release)
+            torrent.for_series, torrent.for_issue = series.id, for_issue
             log(db, "indexer", f"Loaded '{release.title}' from {release.indexer} for '{series.title}'")
             loaded += 1
             left -= holds
         except Exception as exc:
             db.rollback()
-            db.add(IndexerSeen(guid=release.guid[:512]))  # do not retry a broken release every run
+            if not isinstance(exc, httpx.HTTPError):  # an outage says nothing about the release
+                db.merge(IndexerSeen(guid=release.guid[:512]))  # do not retry a broken release every run
             log(db, "error", f"Could not load '{release.title}': {safe_error(exc)}")
     db.commit()
     return loaded

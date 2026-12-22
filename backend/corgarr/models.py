@@ -14,6 +14,11 @@ def now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def naive_now() -> datetime:
+    """Now in UTC without a zone, as SQLite gives dates back."""
+    return now().replace(tzinfo=None)
+
+
 def sort_key(number: str) -> float | None:
     try:
         return float(number)
@@ -59,11 +64,23 @@ class Series(Base):
     cover_url: Mapped[str | None] = mapped_column(String(512), nullable=True)
     provider: Mapped[str] = mapped_column(String(16))
     provider_id: Mapped[str] = mapped_column(String(64))
-    monitored: Mapped[bool] = mapped_column(Boolean, default=False)
+    monitored: Mapped[bool] = mapped_column(Boolean, default=False)  # the series switch; issues keep their ticks
+    # Whether issues that appear later get a tick. Empty only in rows from before this column.
+    monitor_new: Mapped[bool | None] = mapped_column(Boolean, nullable=True, default=False)
+    refreshed: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)  # last looked at
+    refreshed_full: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)  # last read in full
+    source_issue_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
     profile_id: Mapped[int | None] = mapped_column(ForeignKey("format_profiles.id"), nullable=True)
     suwayomi_manga_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    aliases: Mapped[str | None] = mapped_column(Text, nullable=True)  # other names, one per line
+    dropped_editions: Mapped[str | None] = mapped_column(Text, nullable=True)  # source keys an admin removed, one per line
 
     profile: Mapped[FormatProfile | None] = relationship()
+    @property
+    def names(self) -> list[str]:
+        """The title, then the other names."""
+        return [self.title, *(self.aliases or "").splitlines()]
+
     issues: Mapped[list["Issue"]] = relationship(back_populates="series", cascade="all, delete-orphan")
     editions: Mapped[list["Edition"]] = relationship(back_populates="series", cascade="all, delete-orphan")
 
@@ -94,7 +111,9 @@ class Edition(Base):
     # A printing with its own numbering: "2-in-1" no. 4 holds volumes 7 and 8. None: the standard one.
     version: Mapped[str | None] = mapped_column(String(32), nullable=True)
     provider_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    by_hand: Mapped[bool | None] = mapped_column(Boolean, nullable=True)  # a person set the contents
+    # True: a person set the contents. False: they follow the source. Empty: from before this was kept.
+    by_hand: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    source_key: Mapped[str | None] = mapped_column(String(64), nullable=True)  # what the source calls it: "volume:3"
 
     series: Mapped[Series] = relationship(back_populates="editions")
     issue_links: Mapped[list["EditionIssue"]] = relationship(cascade="all, delete-orphan")
@@ -142,8 +161,10 @@ class Torrent(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     infohash: Mapped[str] = mapped_column(String(64), unique=True)
     name: Mapped[str] = mapped_column(String(512), default="")
-    state: Mapped[str] = mapped_column(String(16), default="loading")  # loading | indexed | error
+    state: Mapped[str] = mapped_column(String(16), default="loading")  # loading | indexed | gone (not in qBittorrent)
     save_path: Mapped[str | None] = mapped_column(String(1024), nullable=True)
+    for_series: Mapped[int | None] = mapped_column(Integer, nullable=True)  # the automatic search that loaded it
+    for_issue: Mapped[int | None] = mapped_column(Integer, nullable=True)  # one issue a person searched for
     added: Mapped[datetime] = mapped_column(DateTime, default=now)
 
     files: Mapped[list["TorrentFile"]] = relationship(back_populates="torrent", cascade="all, delete-orphan")
@@ -184,6 +205,20 @@ class Grab(Base):
     status: Mapped[str] = mapped_column(String(16), default="pending")  # pending | done | failed
     progress: Mapped[float] = mapped_column(Float, default=0.0)
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created: Mapped[datetime] = mapped_column(DateTime, default=now)
+    moved: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)  # when progress last went up
+
+
+class Blocked(Base):
+    """A release that is not used again."""
+
+    __tablename__ = "blocked"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    key: Mapped[str] = mapped_column(String(256), unique=True)
+    title: Mapped[str] = mapped_column(String(512), default="")
+    source: Mapped[str] = mapped_column(String(16))
+    reason: Mapped[str] = mapped_column(Text, default="")
+    series_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     created: Mapped[datetime] = mapped_column(DateTime, default=now)
 
 

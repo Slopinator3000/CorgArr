@@ -13,7 +13,12 @@ def index(db: Session) -> Index:
     out: Index = {}
     for series in db.query(Series):
         out.setdefault(normalize(series.title), []).append(series)
-    return out
+    # Other names of a manga (romaji, English) count where no series has that very title.
+    others: Index = {}
+    for series in db.query(Series).filter(Series.aliases.isnot(None)):
+        for key in {normalize(name) for name in series.names} - {normalize(series.title)}:
+            others.setdefault(key, []).append(series)
+    return {**others, **out}
 
 
 def _runs(db: Session, parsed: Parsed, by_title: Index | None = None) -> list[Series]:
@@ -49,12 +54,27 @@ def _right_run(series: Series, issue: Issue, parsed: Parsed) -> bool:
     return not years or any(abs(y - start) <= 1 for y in years for start in (released, series.year or released))
 
 
+def is_annual(title: str) -> bool:
+    return "annual" in normalize(title).split()
+
+
 def match(db: Session, parsed: Parsed, by_title: Index | None = None) -> tuple[Issue | None, Edition | None]:
     """Return (issue, edition); at most one is set."""
+    if parsed.span:
+        return None, None  # "v01-03" is not volume 1
     for series in _runs(db, parsed, by_title):
+        if parsed.annual != is_annual(series.title):
+            continue  # "Batman 001 Annual" is not Batman 1
+        if parsed.number is None and parsed.format == "issue" and not parsed.special and series.kind == "manga":
+            # "Look Back (2022) (Digital)": a work of one volume, or of one chapter, needs no number.
+            books = [e for e in series.editions if e.format == "volume" and not e.version]
+            if len(books) == 1 and not parsed.one_shot:
+                return None, books[0]
+            if len(series.issues) == 1 and not books:
+                return series.issues[0], None
         if parsed.is_collected:
-            editions = [e for e in series.editions
-                        if e.version == parsed.version and (parsed.number is None or e.number == parsed.number)]
+            editions = [e for e in series.editions if e.version == parsed.version and e.number == parsed.number
+                        and (parsed.number or normalize(e.title) == normalize(parsed.series))]
             same_format = [e for e in editions if e.format == parsed.format]
             if same_format:
                 return None, same_format[0]
@@ -75,8 +95,8 @@ LABEL = {"tpb": "TPB", "volume": "Vol.", "hardcover": "Hardcover", "omnibus": "O
 
 def add_edition(db: Session, parsed: Parsed) -> Edition | None:
     """Make the collected edition a numbered file is, when its series is in the library."""
-    series = find_series(db, parsed) if parsed.is_collected and parsed.number else None
-    if not series:
+    series = find_series(db, parsed) if parsed.is_collected and parsed.number and not parsed.span else None
+    if not series or parsed.annual != is_annual(series.title):
         return None
     title = f"Vol. {parsed.number} ({parsed.version})" if parsed.version else f"{LABEL[parsed.format]} {parsed.number}"
     edition = Edition(format=parsed.format, title=title, number=parsed.number, version=parsed.version)

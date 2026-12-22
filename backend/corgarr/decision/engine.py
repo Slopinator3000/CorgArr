@@ -97,7 +97,8 @@ def plan(profile: FormatProfile, wanted: set[int], cov: dict[int, int], candidat
 
 
 def wanted_ids(series: Series) -> set[int]:
-    return {i.id for i in series.issues if i.monitored}
+    """Ticked issues, while the series is monitored."""
+    return {i.id for i in series.issues if i.monitored} if series.monitored else set()
 
 
 def superseded_files(db: Session, edition: Edition, profile: FormatProfile) -> list[LibraryFile]:
@@ -110,18 +111,31 @@ def superseded_files(db: Session, edition: Edition, profile: FormatProfile) -> l
     return [f for f in files if profile.rank(f.format) < r]
 
 
-def refresh_requests(db: Session, series: Series) -> None:
-    """Mark approved requests available once everything they asked for is on disk."""
+def refresh_requests(db: Session, series: Series, reopen: bool = False) -> None:
+    """Mark open requests available once what they asked for is on disk.
+
+    reopen: files were lost, so a request that was available and is still looked for is approved again.
+    """
     from ..models import Request
 
     cov = coverage(db, series)
-    for req in db.query(Request).filter(Request.series_id == series.id, Request.status == "approved"):
+    profile, wanted = profile_for(db, series), wanted_ids(series)
+    for req in db.query(Request).filter(Request.series_id == series.id, Request.status.in_(("pending", "approved", *(["available"] if reopen else [])))):
+        need = 0
         if req.issue_id:
             targets = [req.issue_id]
         elif req.edition_id:
+            # That edition, or something as good for every issue in it: single issues do not count.
             edition = db.get(Edition, req.edition_id)
-            targets = edition.issue_ids if edition else []
+            if not edition:
+                continue
+            if db.query(LibraryFile).filter_by(edition_id=edition.id, recycled=False).count():
+                req.status = "available"
+                continue
+            targets, need = edition.issue_ids, max(profile.rank(edition.format), 0)
         else:
             targets = [i.id for i in db.query(Issue).filter(Issue.series_id == series.id)]
-        if targets and all(cov.get(i, -1) >= 0 for i in targets):
+        if targets and all(cov.get(i, -1) >= need for i in targets):
             req.status = "available"
+        elif req.status == "available" and all(i in wanted for i in targets if cov.get(i, -1) == -1):
+            req.status = "approved"

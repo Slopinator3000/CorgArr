@@ -12,8 +12,9 @@ How a comic gets from "I want this" to a file in the library, as the code does i
 | **Pack** | A torrent whose file list CorgArr has indexed. Every file starts as "do not download". |
 | **Coverage** | For one issue, the best format on disk that contains it: its own file, or an edition that includes it. |
 | **Profile** | The order of formats, the format to stop upgrading at (cutoff), and whether to upgrade at all. |
-| **Monitored** | CorgArr looks for this issue by itself. Monitoring a series monitors all its current issues, and those a later metadata refresh adds. |
-| **Grab** | One download, in flight or finished, from a pack or from Suwayomi. The Queue page lists them. |
+| **Monitored** | A series has a switch, and each issue has a tick. CorgArr looks for ticked issues of monitored series. A second switch, Monitor new issues, decides whether issues that appear later get a tick. |
+| **Grab** | One download, in flight or finished, from a pack or from Suwayomi. Activity, Queue lists the open ones. |
+| **Blocked** | A release CorgArr will not choose again by itself. |
 | **Collection** | A reading order across series. It links to issues and editions, or holds files of its own. |
 
 ## The main path
@@ -21,7 +22,7 @@ How a comic gets from "I want this" to a file in the library, as the code does i
 ```mermaid
 flowchart TD
   A[User: Discover or search] -->|Request| B{Admin, or auto-approve?}
-  B -->|no| C[Request pending] -->|admin approves| D
+  B -->|no| C[Waiting for approval] -->|admin approves| D
   B -->|yes| D[Issues become monitored]
   L[Admin: Library, add series] --> D
   I[Admin: Import existing files] --> K[Coverage]
@@ -43,47 +44,64 @@ flowchart TD
 
 ### 1. A series enters the library
 
-- **Request.** Any user picks a series on Discover and presses Request. The series is created at once, unmonitored, and the request waits. For an admin, or with auto-approve on, it is approved straight away. `[api/routes.py: create_request]`
-- **Direct add.** An admin adds it on the Library page, monitored.
+- **Request.** Any user picks a series on Discover, or an issue or collected edition on a series page, and presses Request. A new series is created at once, not monitored, and the request waits. For an admin, or with auto-approve on, it is approved straight away. Asking again while a request is open returns that request; after a denial it is put to the admins again. What CorgArr looks for already is approved at once. `[api/routes.py: create_request]`
+- **Direct add.** An admin adds it on Library or Discover and chooses what to look for: all issues, only new ones, or nothing yet.
 - **Discover and link.** An admin adds it and links a Suwayomi source in one step.
 - **Import.** An admin matches folders already on disk. The files move into the series folder and count as on disk. `[importer/library_import.py]`
 
 Creating a series fetches its issues and, for manga, its volumes. MangaDex supplies which chapters a volume holds where its data is consistent; otherwise an admin sets it. MangaUpdates gives the chapter count of a running series.
 
-The issue list is read again only when an admin presses **Refresh metadata**. New issues do not appear by themselves. `[metadata/]`
+Every hour, series not refreshed for a day are refreshed, 25 at a time, oldest first. ComicVine is asked only for issue counts, 100 series per call; a series is read in full when its count changed or 30 days have passed. New issues get a tick if the series says so. **Refresh metadata** does it at once. `[metadata/, jobs/tasks.py: refresh_due]`
 
 ### 2. Approval
 
-Approving monitors what was asked for: the series, one issue, or the issues of one edition. Denying changes nothing else. `[api/routes.py: _approve]`
+Approving ticks what was asked for: the whole series, one issue, or the issues of one edition, and turns the series on. If the series was off, its old ticks are cleared first, except those of other approved requests. Others waiting for the same thing are approved with it. Denying changes nothing else, and a denied request can be approved later. `[api/routes.py: _approve]`
 
 ### 3. Search
 
 | Trigger | Covers | Indexers |
 |---|---|---|
-| Every 15 minutes | Monitored issues | At most twice a day per series, if the setting is on |
-| After a series, edition, match, profile or approval changes | Monitored issues | Same limit |
-| Search monitored; Search on a Wanted row | Monitored issues of a series | Now |
-| Search all (Wanted), Search for wanted now (Queue) | Monitored issues of every series | Same limit |
-| Auto on an issue row | That issue, monitored or not | Now |
-| Interactive search, Pick | Lists torrent releases; the admin chooses | Now |
+| Every 15 minutes | Wanted issues | At most twice a day per series, if the setting is on |
+| After a series, edition, match, profile or approval changes | Wanted issues of the series that changed | Same limit |
+| Search automatically, on a series page or a Wanted row | Wanted issues of that series | Now |
+| Search automatically for all, on Wanted | Wanted issues of every series, in the background | Now |
+| Automatic, on an issue row | That issue, ticked or not | Now |
+| Choose a release | Lists torrent releases; the admin chooses | Now |
+
+"Wanted" means ticked, in a monitored series, and not on disk or below the profile's cutoff. One failing series or release does not stop the rest.
 
 `[jobs/tasks.py: search_series]`
 
 ### 4. Choosing a release
 
-Candidates are files in loaded packs and, when an issue is missing, chapters on the linked Suwayomi source. They are taken best format first. One is chosen when it gives at least one wanted issue a better format than it has. Missing issues always qualify. Issues on disk qualify only if the profile upgrades and they are below the cutoff. `[decision/engine.py: plan]`
+Candidates are files in loaded packs and, when an issue is missing, chapters on the linked Suwayomi source. They are taken best format first. One is chosen when it gives at least one wanted issue a better format than it has. Missing issues always qualify. Issues on disk qualify only if the profile upgrades and they are below the cutoff. With **Ask before replacing files** on, releases that would replace files wait under Wanted, Upgrades, also when they would fill a gap as well. Blocked releases are skipped. `[decision/engine.py: plan]`
 
 An edition whose contents are not set covers no issue, so it is never chosen automatically.
 
 ### 5. Indexers
 
-When a missing issue has no candidate, the indexers are asked. Titles are read for series, volume and chapter ranges, and version. The release that holds the most missing issues is loaded into qBittorrent with nothing downloading, two at most per search. Releases with no seeders, and releases loaded or tried before, are skipped. A release titled by volume counts only for volumes whose contents are set. All of this needs qBittorrent.
+When a missing issue has no candidate, the indexers are asked. Titles are read for series, volume and chapter ranges, and version. The best release is loaded into qBittorrent with nothing downloading, two at most per search. Releases with no seeders, and releases loaded or tried before, are skipped.
 
-Once the file list is indexed, step 3 runs again for monitored issues. After Auto on an unmonitored issue, press Auto again. `[sources/indexers.py, parsing/release.py]`
+The best release is the one that holds the most missing issues; releases within a tenth of the most count as equal. Among those, one with at least three seeders goes first. For manga, the next points are, in order: volumes before loose chapters, black and white before colored, published volumes before chapters an uploader joined, images every reader opens before JPEG XL and AVIF, a digital source, and a corrected version. What is still equal is decided by the number of missing issues, then by seeders.
+
+A manga is found under all its names from AniList, so "Kusuriya no Hitorigoto" and "The Apothecary Diaries" are the same series. The automatic search never loads releases tagged as raw or in another language than English. For manga it also never loads:
+
+- novels and audiobooks, which nyaa.si lists beside manga: "Title v01-07 [Yen Press] [Stick]" is a novel, and so is anything under 12 MB per volume
+- colored editions, unless the series itself is one
+- deluxe, collector's and omnibus editions in place of normal volumes: they number their books differently
+- another part or a spin-off of the series
+
+An admin can load any of these with **Load pack**.
+
+A release titled by volume counts only for volumes whose contents are set. All of this needs qBittorrent.
+
+The scheduled search stops loading packs for a series after four that gave it nothing; a person can still load more.
+
+Once the file list is indexed, step 3 runs again for the series, and for the one issue an Automatic search was started for. `[sources/indexers.py, parsing/release.py]`
 
 ### 6. Packs
 
-A pack comes from an indexer, a magnet link or a `.torrent`. Each file is matched to an issue or an edition by its name. Runs that share a title are told apart by year: a file must fit the release date of its issue or the first year of its run. A numbered collected file with no edition creates one. Unmatched files are matched again whenever the library changes. An admin can set a match by hand. `[sources/torrent_packs.py]`
+A pack comes from an indexer, a magnet link or a `.torrent`. Each file is matched to an issue or an edition by its name. Runs that share a title are told apart by year: a file must fit the release date of its issue or the first year of its run. Annuals match only annuals, and a file that covers a range of issues is not matched to its first one. A numbered collected file with no edition creates one. A manga of one volume needs no number. Where a name tells which chapters a volume holds ("v67 c657-667", "001-006 as v01") and nothing else does, the volume gets those contents. When several files hold the same thing, the order of step 5 decides. Unmatched files are matched again whenever the library changes. An admin can set a match by hand. `[sources/torrent_packs.py]`
 
 ### 7. Download and import
 
@@ -100,18 +118,22 @@ Every 15 seconds CorgArr checks progress. A finished file is:
 
 | Failure | Where it shows | What happens next |
 |---|---|---|
-| A pack file is damaged or cannot be imported | Queue, History | Waits for Retry |
-| The library share is offline | History | Imports wait until it is back |
-| The file is gone from qBittorrent | Queue | Chosen again at the next search |
-| Suwayomi cannot download a chapter | Queue | Queued again at the next search |
-| qBittorrent or Suwayomi cannot be reached | Container log only | Tried again in 15 seconds |
-| A magnet never gets its file list | Packs, as Loading | Waits without a limit |
+| A file is damaged | Blocked, History | The release is blocked and the next best one is tried |
+| A file cannot be imported for another reason | Queue, History, menu count | Waits: Retry, or Block and try another |
+| Suwayomi cannot download a chapter | Queue, History, menu count | The same |
+| A download makes no progress | Notice after a day | With a time limit in Settings, it is blocked and another is tried |
+| The torrent was removed from qBittorrent | Packs, Queue | The pack is not used until the torrent is back |
+| The library share is offline | Notice | Imports wait until it is back |
+| qBittorrent or Suwayomi cannot be reached | Notice | Tried again in 15 seconds |
+| A magnet never gets its file list | Notice after a while; Packs, as Loading | Waits; other packs go on |
 
-Retry removes the entry and searches at once, for monitored issues.
+Every torrent, file and chapter is handled by itself, so one failure holds up nothing else.
+
+An admin can also stop a running or failed download. That takes the tick off its issues, so it does not start again. Blocked releases can be unblocked under Activity, Blocked. `[jobs/tasks.py: stop_grab, block_grab, retry_grab]`
 
 ### 9. Files changed outside CorgArr
 
-Scan library folder, on the Queue page, records files it finds in place and forgets files that are gone. It never runs by itself. It forgets nothing when more than half of the files look missing. A series added to the library picks up files already in its folder.
+Once a day, or with **Check library folder** on the Library page, CorgArr records files it finds in place and forgets files that are gone. It forgets nothing when more than half of the files look missing. A series added to the library picks up files already in its folder.
 
 The file `.corgarr-library` in the library folder shows that the share is mounted. Without it, and with none of the recorded files in sight, CorgArr writes nothing there.
 
@@ -123,6 +145,9 @@ stateDiagram-v2
   [*] --> pending
   pending --> approved: admin or auto-approve
   pending --> denied
+  pending --> available: it came in meanwhile
+  available --> approved: its files were lost
+  denied --> approved: admin changes their mind
   approved --> available: all on disk
 ```
 
@@ -134,14 +159,20 @@ stateDiagram-v2
   state "Grab: failed" as f
   [*] --> p
   p --> d: imported
-  p --> f: file gone, not found, or source error
-  f --> [*]: Retry
+  p --> f: cannot be imported or fetched
+  p --> blocked: damaged, stalled, or by the admin
+  p --> [*]: stopped
+  f --> p: Retry
+  f --> blocked: by the admin
+  blocked --> [*]: the next best release is tried
 ```
 
 ## Who sees what
 
 | Page | User | Admin |
 |---|---|---|
-| Discover, Requests, Collections (view) | yes | yes |
+| Discover, Collections (view) | yes | yes |
+| Requests | Their own | All, and decides |
 | Series page | View and request | Everything |
-| Library, Wanted, Queue, Packs, Import, Settings | no | yes |
+| Library (Series, Import), Wanted (Missing, Upgrades), Activity (Queue, History, Blocked, Packs), Settings | no | yes |
+| Notices on top of every page | no | yes |

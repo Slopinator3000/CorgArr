@@ -55,6 +55,10 @@ DEFAULTS: dict[str, str] = {
     # Search the indexers for packs when a monitored issue is in no loaded pack.
     "indexer_auto_search": "true",
     "auto_approve": "false",
+    # Wait for an admin before a better format replaces files on disk.
+    "ask_before_upgrade": "false",
+    # Block a download that made no progress for this many minutes. 0: never.
+    "stall_minutes": "0",
     "recycle_superseded": "true",
     # Turn CBR, CB7, CBT, RAR, 7z and ZIP files into verified CBZ when they enter the library.
     "convert_to_cbz": "true",

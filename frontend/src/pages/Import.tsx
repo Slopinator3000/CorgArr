@@ -1,8 +1,9 @@
 import { useQuery } from "@tanstack/react-query";
 import { useRef, useState } from "react";
 import { Link } from "react-router-dom";
-import { api, type SearchResult, type SeriesSummary } from "../api";
-import { Badge, Button, Empty, ErrorNote, post, useAction } from "../ui";
+import { api, type SearchAnswer, type SearchResult, type SeriesSummary } from "../api";
+import { Badge, Button, Empty, ErrorNote, Loading, post, useAction } from "../ui";
+import { LibraryTabs } from "./Library";
 
 type Row = {
   folder_id: string; folder: string; key: string; title: string; kind: "comic" | "manga"; year: number | null;
@@ -14,7 +15,7 @@ type Result = {
 };
 type Scan = { rows: Row[]; skipped: { unreadable: { folder: string; error: string }[]; other_files: Record<string, number> } };
 /** What a metadata search for one row came back with. */
-type Suggestion = { state: "searching" } | { state: "done"; results: SearchResult[]; errors: string[] } | { state: "failed"; error: string };
+type Suggestion = { state: "searching" } | { state: "done"; results: SearchResult[]; errors: string[]; no_comics: boolean } | { state: "failed"; error: string };
 
 const rowId = (row: Row) => `${row.folder_id}|${row.key}`;
 const valueOf = (r: SearchResult) => (r.series_id ? `s${r.series_id}` : `${r.provider}|${r.provider_id}`);
@@ -41,16 +42,17 @@ function FileList({ result, done }: { result: Result; done: boolean }) {
   );
 }
 
-function ImportRow({ row, monitor, library, suggestion, onFind }: {
+function ImportRow({ row, monitor, library, suggestion, onFind, onDone }: {
   row: Row; monitor: boolean; library: SeriesSummary[]; suggestion: Suggestion | undefined;
-  onFind: (title: string, kind: string) => void;
+  onFind: (title: string, kind: string) => void; onDone: (r: Result) => void;
 }) {
   const [title, setTitle] = useState(row.title);
-  const [kind, setKind] = useState(row.kind);
+  const matched = library.find((s) => s.id === row.series_id);
+  const [chosenKind, setKind] = useState<Row["kind"] | null>(null);
+  const kind = chosenKind ?? matched?.kind ?? row.kind;
   const [picked, setPicked] = useState<string | null>(null);  // the user's own choice, if they made one
   const [asIssues, setAsIssues] = useState(false);
   const [plan, setPlan] = useState<Result | null>(null);
-  const [done, setDone] = useState<Result | null>(null);
 
   const results = suggestion?.state === "done" ? suggestion.results : [];
   const searching = suggestion?.state === "searching";
@@ -64,20 +66,9 @@ function ImportRow({ row, monitor, library, suggestion, onFind }: {
       : { series_id: Number(choice.slice(1)) }),
   });
   const preview = useAction(() => post("/import", body(true)).then((r) => setPlan(r as Result)), [["series"]]);
-  const run = useAction(() => post("/import", body(false)).then((r) => { setDone(r as Result); setPlan(null); }),
+  const run = useAction(() => post("/import", body(false)).then((r) => { onDone(r as Result); setPlan(null); }),
     [["series"], ["import-folders"]]);
 
-  if (done) {
-    return (
-      <div className="px-3 py-3">
-        <div className="flex items-center gap-2 text-sm">
-          <Badge tone="good">Imported</Badge>
-          <Link className="text-primary hover:underline" to={`/series/${done.series_id}`}>{done.series}</Link>
-        </div>
-        <FileList result={done} done />
-      </div>
-    );
-  }
   const nothing = suggestion?.state === "done" && results.length === 0;
   const fresh = results.filter((r) => !r.series_id);
   return (
@@ -93,7 +84,7 @@ function ImportRow({ row, monitor, library, suggestion, onFind }: {
         <Button disabled={!title.trim() || searching} onClick={() => { setPicked(null); setPlan(null); onFind(title.trim(), kind); }}>
           {searching ? "Searching…" : "Find match"}
         </Button>
-        <select className="min-w-64 flex-1" value={choice} onChange={(e) => { setPicked(e.target.value); setPlan(null); }} aria-label="Series">
+        <select className="min-w-0 flex-1 basis-64" value={choice} onChange={(e) => { setPicked(e.target.value); setPlan(null); }} aria-label="Series">
           <option value="">{searching ? "Searching…" : nothing ? "No match found" : "Choose a series…"}</option>
           {fresh.length > 0 && (
             <optgroup label="Found">
@@ -122,7 +113,11 @@ function ImportRow({ row, monitor, library, suggestion, onFind }: {
         These files are single issues, not volumes or collected editions (reads “v02” or “TPB 3” as an issue number)
       </label>
       {suggestion?.state === "failed" && <ErrorNote error={new Error(suggestion.error)} />}
-      {suggestion?.state === "done" && suggestion.errors.map((e) => <ErrorNote key={e} error={new Error(e)} />)}
+      {suggestion?.state === "done" && !choice && suggestion.errors.map((e) => <ErrorNote key={e} error={new Error(e)} />)}
+      {nothing && suggestion?.state === "done" && suggestion.no_comics && !choice && (
+        <p className="mt-2 text-sm text-warning">Comics cannot be matched yet: no comic source is set up. <Link className="text-primary underline" to="/settings#metadata">Add a ComicVine key</Link></p>
+      )}
+      {!picked && matched && <p className="mt-1 text-xs text-muted">Matched by name to a series in your library.</p>}
       <ErrorNote error={preview.error ?? run.error} />
       {plan && <FileList result={plan} done={false} />}
     </div>
@@ -136,18 +131,17 @@ type Step = {
 type CollectionPlan = { collection: string; steps: Step[] };
 
 /** Offered above a folder's rows: import the whole folder, sub-folders included, as one collection. */
-function FolderAsCollection({ row, fileCount, library }: { row: Row; fileCount: number; library: SeriesSummary[] }) {
+function FolderAsCollection({ row, fileCount, library, onDone }: { row: Row; fileCount: number; library: SeriesSummary[]; onDone: (r: CollectionPlan) => void }) {
   const [open, setOpen] = useState(false);
   const guess = (row.folder.split("/").pop() ?? "").replace(/_/g, " ").replace(/[([{][^)\]}]*[)\]}]/g, " ").replace(/\s+/g, " ").trim();
   const [name, setName] = useState(guess || row.folder);
   // The user's own choice per file: a library series id, or null for "keep in the collection".
   const [matches, setMatches] = useState<Record<string, number | null>>({});
   const [plan, setPlan] = useState<CollectionPlan | null>(null);
-  const [done, setDone] = useState<CollectionPlan | null>(null);
   const send = (dry_run: boolean, chosen = matches) =>
     post("/import/collection", { folder_id: row.folder_id, name, dry_run, matches: chosen }) as Promise<CollectionPlan>;
   const preview = useAction((chosen: Record<string, number | null> | void) => send(true, chosen ?? matches).then(setPlan));
-  const run = useAction(() => send(false).then((r) => { setDone(r); setPlan(null); }),
+  const run = useAction(() => send(false).then((r) => { onDone(r); setPlan(null); setOpen(false); }),
     [["import-folders"], ["collections"], ["series"]]);
 
   function choose(step: Step, value: string) {
@@ -156,16 +150,16 @@ function FolderAsCollection({ row, fileCount, library }: { row: Row; fileCount: 
     preview.mutate(next);  // show where the file goes with the new choice
   }
 
-  const shown = done ?? plan;
+  const shown = plan;
   const linked = shown?.steps.filter((s) => s.series_id).length ?? 0;
   const steps = shown && (
     <div className="mt-2 rounded border border-line bg-main p-3 text-sm">
       <p>
-        {done ? "Imported" : "Will import"} {shown.steps.length} step(s) into the collection “{shown.collection}”:
+        Will import {shown.steps.length} step(s) into the collection “{shown.collection}”:
         {" "}{linked} linked to a library series, {shown.steps.length - linked} kept as the collection’s own files.
       </p>
       <div className="mt-2 max-h-96 overflow-y-auto">
-        <table className="w-full">
+        <table className="stack w-full">
           <thead><tr><th>#</th><th>File</th><th>Series match</th><th>Goes to</th></tr></thead>
           <tbody>
             {shown.steps.map((step) => (
@@ -173,9 +167,6 @@ function FolderAsCollection({ row, fileCount, library }: { row: Row; fileCount: 
                 <td className="text-muted">{step.position}</td>
                 <td className="break-all text-xs">{step.file.split("/").pop()}</td>
                 <td>
-                  {done
-                    ? (step.linked ?? <span className="text-muted">Own file</span>)
-                    : (
                       <select className="max-w-56" value={step.series_id ?? "own"} disabled={preview.isPending}
                         onChange={(e) => choose(step, e.target.value)} aria-label={`Series for step ${step.position}`}>
                         <option value="own">Keep as the collection’s own file</option>
@@ -183,12 +174,11 @@ function FolderAsCollection({ row, fileCount, library }: { row: Row; fileCount: 
                           {library.map((s) => <option key={s.id} value={s.id}>{s.title}{s.year ? ` (${s.year})` : ""}</option>)}
                         </optgroup>
                       </select>
-                    )}
-                  {!done && step.linked && <div className="text-xs text-success">{step.linked}</div>}
+                  {step.linked && <div className="text-xs text-success">{step.linked}</div>}
                 </td>
                 <td className="break-all text-xs">
                   {step.to}
-                  {step.converted && <span className="text-queue"> ({done ? "converted to CBZ, verified" : "will be converted to CBZ"})</span>}
+                  {step.converted && <span className="text-queue"> (will be converted to CBZ)</span>}
                   {step.note && <div className="text-warning">{step.note}</div>}
                 </td>
               </tr>
@@ -199,15 +189,6 @@ function FolderAsCollection({ row, fileCount, library }: { row: Row; fileCount: 
     </div>
   );
 
-  if (done) {
-    return (
-      <div className="bg-dark/60 px-3 py-3">
-        <div className="flex items-center gap-2 text-sm"><Badge tone="good">Imported</Badge>
-          <Link className="text-primary hover:underline" to="/collections">Open Collections</Link></div>
-        {steps}
-      </div>
-    );
-  }
   return (
     <div className="bg-dark/60 px-3 py-2">
       <div className="flex flex-wrap items-center gap-2 text-sm">
@@ -218,7 +199,7 @@ function FolderAsCollection({ row, fileCount, library }: { row: Row; fileCount: 
       </div>
       {open && (
         <div className="mt-2 flex flex-wrap items-center gap-2">
-          <input className="min-w-64 flex-1" value={name} onChange={(e) => { setName(e.target.value); setPlan(null); }} aria-label="Collection name" />
+          <input className="min-w-0 flex-1 basis-64" value={name} onChange={(e) => { setName(e.target.value); setPlan(null); }} aria-label="Collection name" />
           {plan
             ? <Button tone="primary" disabled={run.isPending || preview.isPending || plan.steps.length === 0} onClick={() => run.mutate()}>
                 {run.isPending ? "Importing…" : `Import ${plan.steps.length} step(s)`}
@@ -244,6 +225,8 @@ export default function Import() {
   const [monitor, setMonitor] = useState(false);
   const [suggestions, setSuggestions] = useState<Record<string, Suggestion>>({});
   const [progress, setProgress] = useState<{ at: number; of: number } | null>(null);
+  // What was imported on this visit. The folders themselves leave the list below.
+  const [finished, setFinished] = useState<{ result?: Result; collection?: CollectionPlan }[]>([]);
   const stop = useRef(false);
   const library = useQuery({ queryKey: ["series"], queryFn: () => api<SeriesSummary[]>("/series") });
   const scan = useQuery({ queryKey: ["import-folders"], queryFn: () => api<Scan>("/import/folders"), staleTime: Infinity });
@@ -257,7 +240,7 @@ export default function Import() {
     setSuggestions((s) => ({ ...s, [id]: { state: "searching" } }));
     try {
       const year = row.year ? `&year=${row.year}` : "";
-      const found = await api<{ results: SearchResult[]; errors: string[] }>(
+      const found = await api<SearchAnswer>(
         `/import/suggest?kind=${kind}&title=${encodeURIComponent(title)}${year}`);
       setSuggestions((s) => ({ ...s, [id]: { state: "done", ...found } }));
     } catch (e) {
@@ -278,8 +261,8 @@ export default function Import() {
 
   return (
     <>
-      <div className="flex items-center gap-2">
-        <h1 className="flex-1">Library import</h1>
+      <LibraryTabs />
+      <div className="flex flex-wrap items-center gap-2">
         <Button disabled={scan.isFetching || !!progress} onClick={() => { setSuggestions({}); scan.refetch(); }}>
           {scan.isFetching ? "Scanning…" : "Scan again"}
         </Button>
@@ -288,12 +271,12 @@ export default function Import() {
           : <Button disabled={!rows?.length} onClick={findAll}>Find matches for all</Button>}
       </div>
       <p className="mt-1 text-sm text-muted">
-        Comic files in the library folder that CorgArr does not manage yet. Match each folder to a series, preview, then
+        Files in the library folder that CorgArr does not manage yet. Match each folder to a series, preview, then
         import: files are moved and renamed into the series folder. Files that match nothing stay where they are.
       </p>
       <label className="mt-3 flex items-center gap-2 text-sm">
         <input type="checkbox" checked={monitor} onChange={(e) => setMonitor(e.target.checked)} />
-        Monitor imported series, so missing issues are searched for
+        Also look for the issues that are missing from the series I import
       </label>
       <ErrorNote error={scan.error} />
       {!!skipped?.unreadable.length && (
@@ -310,7 +293,15 @@ export default function Import() {
           Folders of loose page images need packing into .cbz first.
         </p>
       )}
-      {rows?.length === 0 && <div className="mt-4"><Empty>No comic archives are waiting for import.</Empty></div>}
+      {finished.map(({ result, collection }, i) => (
+        <div key={finished.length - i} role="status" className="mt-3 rounded border border-line px-3 py-2 text-sm">
+          <Badge tone="good">Imported</Badge>{" "}
+          {result && <><Link className="text-primary hover:underline" to={`/series/${result.series_id}`}>{result.series}</Link><FileList result={result} done /></>}
+          {collection && <>{collection.steps.length} step(s) into <Link className="text-primary hover:underline" to="/collections">{collection.collection}</Link>, {collection.steps.filter((x) => x.linked).length} linked to a library series</>}
+        </div>
+      ))}
+      {scan.isLoading && <Loading>Reading the library folder…</Loading>}
+      {rows?.length === 0 && <div className="mt-4"><Empty>Every comic file in the library folder is managed. Put folders with comics in the library folder and press Scan again.</Empty></div>}
       <div className="mt-4 divide-y divide-line rounded border border-line empty:hidden">
         {rows?.map((row, index) => {
           const sameFolder = rows.filter((r) => r.folder_id === row.folder_id);
@@ -318,9 +309,9 @@ export default function Import() {
           return (
             <div key={rowId(row)} className="divide-y divide-line">
               {first && sameFolder.length > 1 && row.folder !== "." && (
-                <FolderAsCollection row={row} library={library.data ?? []} fileCount={sameFolder.reduce((n, r) => n + r.file_count, 0)} />
+                <FolderAsCollection onDone={(r) => setFinished((f) => [{ collection: r }, ...f])} row={row} library={library.data ?? []} fileCount={sameFolder.reduce((n, r) => n + r.file_count, 0)} />
               )}
-              <ImportRow row={row} monitor={monitor} library={library.data ?? []}
+              <ImportRow onDone={(r) => setFinished((f) => [{ result: r }, ...f])} row={row} monitor={monitor} library={library.data ?? []}
                 suggestion={suggestions[rowId(row)]} onFind={(title, kind) => find(row, title, kind)} />
             </div>
           );

@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 
 from ..config import env, flag
 from ..decision import engine
-from ..models import Edition, Issue, LibraryFile, Series, log
+from ..models import Edition, Issue, LibraryFile, Series, TorrentFile, log
 from ..parsing import filename
 from . import convert
 
@@ -168,7 +168,7 @@ def import_file(db: Session, settings: dict[str, str], src: Path, series: Series
             convert.to_cbz(src, staged)  # reads every page
             own_copy = True
         else:
-            if zipped:
+            if zipped or src.suffix.lower() in (".cbz", ".zip"):
                 convert.check_zip(src)
             try:
                 os.link(src, staged)
@@ -203,35 +203,41 @@ def forget_missing(db: Session) -> int:
                 gone.append(record)
         except OSError:
             pass
-    if len(records) > 10 and len(gone) > len(records) / 2:
+    if len(gone) > 1 and len(gone) > len(records) / 2:
         log(db, "error", f"Library scan: {len(gone)} of {len(records)} files look missing. "
                          "Nothing was removed; check that the library share is mounted.")
         return 0
     for record in gone:
+        # The pack file it came from can be used again.
+        db.query(TorrentFile).filter(TorrentFile.status == "imported", TorrentFile.issue_id == record.issue_id,
+                                     TorrentFile.edition_id == record.edition_id).update(
+            {"status": "indexed", "progress": 0.0}, synchronize_session=False)
         log(db, "scan", f"File is gone, record removed: {Path(record.path).name}")
         db.delete(record)
     db.flush()
     return len(gone)
 
 
-def scan_library(db: Session, settings: dict[str, str]) -> int:
+def scan_library(db: Session, settings: dict[str, str]) -> dict:
     """Pick up files already in the library folder that the database does not know."""
     require_library(db)
-    forget_missing(db)
+    removed = forget_missing(db)
     added = adopt(db, env.library_dir)
     for series in db.query(Series):
-        engine.refresh_requests(db, series)
+        engine.refresh_requests(db, series, reopen=removed > 0)
     if added:
         log(db, "scan", f"Library scan found {added} file(s)")
     db.commit()
-    return added
+    return {"added": added, "removed": removed}
 
 
 def adopt(db: Session, folder: Path, only: Series | None = None) -> int:
     """Record comic files in a folder that match the library and are not on record yet."""
+    from ..metadata import combined
     from ..parsing import filename, matcher
 
     known = {f.path for f in db.query(LibraryFile.path)}
+    by_title = matcher.index(db)
     added = 0
     for path in folder.rglob("*"):
         if ".recycle" in path.parts or not path.is_file() or str(path) in known:
@@ -239,11 +245,16 @@ def adopt(db: Session, folder: Path, only: Series | None = None) -> int:
         try:
             str(path).encode("utf-8")
         except UnicodeEncodeError:
-            continue  # a name that is not UTF-8 cannot be stored; the Import page renames such files
+            continue  # a name that is not UTF-8 cannot be stored; an import renames such files
         parsed = filename.parse(path.relative_to(env.library_dir).as_posix())
         if not parsed:
             continue
-        issue, edition = matcher.match(db, parsed)
+        issue, edition = matcher.match(db, parsed, by_title)
+        if not (issue or edition) and (owner := matcher.find_series(db, parsed)) and (not only or owner.id == only.id):
+            # A 2-in-1 or deluxe book, which no metadata source lists.
+            edition = matcher.add_edition(db, parsed)
+            if edition:
+                combined.fill(db, edition.series)
         if not (issue or edition):
             continue
         if only and (issue or edition).series_id != only.id:

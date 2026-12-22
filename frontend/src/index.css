@@ -34,9 +34,22 @@
   input, select, textarea {
     @apply rounded border border-line bg-field px-2 py-1 text-sm text-ink outline-none focus:border-primary;
   }
-  input[type="checkbox"] { @apply h-4 w-4; }
+  input[type="checkbox"], input[type="radio"] { @apply h-4 w-4 shrink-0; }
+  :is(button, a, summary, select, textarea, input):focus-visible { outline: 2px solid var(--color-primary); outline-offset: 2px; }
+  input:is([type="checkbox"], [type="radio"]):focus-visible { outline: 2px solid var(--color-primary) !important; }
+  input, select { max-width: 100%; }
   th { @apply px-2 py-1 text-left text-xs font-medium uppercase tracking-wide text-muted; }
   td { @apply border-t border-line px-2 py-1.5 text-sm; }
   h1 { @apply text-xl font-bold; }
   h2 { @apply mb-2 mt-6 text-sm font-medium uppercase tracking-wide text-muted; }
+}
+
+/* On a phone a table row becomes a card: cells stack, with their column name where it helps. */
+@media (max-width: 639px) {
+  table.stack thead { display: none; }
+  table.stack, table.stack tbody { display: block; }
+  table.stack tr { display: block; padding: 0.6rem 0; border-top: 1px solid var(--color-line); }
+  table.stack td { display: block; border: 0; padding: 0.15rem 0; text-align: left; white-space: normal; overflow-wrap: anywhere; }
+  table.stack td:empty { display: none; }
+  table.stack td[data-label]::before { content: attr(data-label) ": "; color: var(--color-muted); }
 }

@@ -51,6 +51,12 @@ class QBit:
         if not r.is_success or r.text.strip() == "Fails.":
             raise QBitError(f"qBittorrent refused the torrent ({r.status_code} {r.text.strip()[:80]})")
 
+    def hashes(self) -> set[str]:
+        """Infohashes of every torrent qBittorrent has."""
+        r = self._call("GET", "torrents/info")
+        r.raise_for_status()
+        return {row[k].lower() for row in r.json() for k in ("hash", "infohash_v1") if row.get(k)}
+
     def info(self, infohash: str) -> dict | None:
         r = self._call("GET", "torrents/info", params={"hashes": infohash})
         r.raise_for_status()

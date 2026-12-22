@@ -20,7 +20,7 @@ export async function api<T = any>(path: string, options: { method?: string; bod
 }
 
 export type User = { id: number; username: string; role: "admin" | "user" };
-export type Profile = { id: number; name: string; ranking: string[]; cutoff: string; upgrade: boolean };
+export type Profile = { id: number; name: string; ranking: string[]; cutoff: string; upgrade: boolean; series?: number; default?: boolean };
 export type SeriesSummary = {
   id: number; kind: "comic" | "manga"; title: string; year: number | null; publisher: string | null;
   cover_url: string | null; monitored: boolean; profile_id: number | null; provider: string;
@@ -31,12 +31,39 @@ export type Issue = {
   monitored: boolean; have: string | null; downloading: boolean;
 };
 export type Edition = { id: number; format: string; title: string; number: string | null; issue_ids: number[]; have: boolean; version: string | null; in_pack: boolean };
-export type SeriesDetail = SeriesSummary & { description: string | null; profile: Profile; issues: Issue[]; editions: Edition[] };
+export type SeriesDetail = SeriesSummary & { description: string | null; profile: Profile; issues: Issue[]; editions: Edition[];
+  monitor_new: boolean; file_count: number; refreshed: string | null; requests: OwnRequest[];
+};
+export type RequestStatus = "pending" | "approved" | "denied" | "available";
+export type OwnRequest = { id: number; status: RequestStatus; issue_id: number | null; edition_id: number | null };
+export type Status = "available" | "partial" | "requested" | "pending" | "looking" | null;
 export type SearchResult = {
   provider: string; provider_id: string; kind: string; title: string; year: number | null;
-  publisher: string | null; cover_url: string | null; issue_count: number | null; series_id: number | null;
+  publisher: string | null; cover_url: string | null; issue_count: number | null; series_id: number | null; status?: Status; description?: string | null;
 };
+export type SearchAnswer = { results: SearchResult[]; errors: string[]; no_comics: boolean };
 
 export const FORMAT_LABEL: Record<string, string> = {
   issue: "Single issue / chapter", tpb: "Trade paperback", volume: "Volume", hardcover: "Hardcover", omnibus: "Omnibus",
 };
+
+export type Tone = "good" | "busy" | "bad" | "muted";
+
+/** One wording per state, used on every page. */
+export const STATUS: Record<Exclude<Status, null>, { label: string; tone: Tone }> = {
+  available: { label: "Available", tone: "good" },
+  partial: { label: "Partly available", tone: "good" },
+  requested: { label: "Approved", tone: "busy" },
+  pending: { label: "Waiting for approval", tone: "muted" },
+  looking: { label: "Being looked for", tone: "busy" },
+};
+export const REQUEST_STATUS: Record<RequestStatus, { label: string; tone: Tone }> = {
+  pending: STATUS.pending, approved: STATUS.requested, available: STATUS.available, denied: { label: "Denied", tone: "bad" },
+};
+
+export type Monitor = "all" | "new" | "none";
+export const MONITOR_LABEL: Record<Monitor, string> = {
+  all: "All issues", new: "Only new issues from now on", none: "Nothing yet",
+};
+export const when = (iso: string) => new Date(iso + "Z").toLocaleString();
+export const units = (kind: string, n?: number) => (kind === "manga" ? "chapter" : "issue") + (n === 1 ? "" : "s");

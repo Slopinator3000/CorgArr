@@ -32,8 +32,13 @@ def verify_password(password: str, stored: str) -> bool:
         return False
 
 
+def _mark(user: User) -> str:
+    """Ties a session to this account and password: ids of removed users are used again."""
+    return hashlib.sha256(f"{user.username}|{user.pw_hash}".encode()).hexdigest()[:24]
+
+
 def make_token(user: User) -> str:
-    return jwt.encode({"sub": str(user.id), "exp": int(time.time()) + TTL}, env.secret(), algorithm="HS256")
+    return jwt.encode({"sub": str(user.id), "acc": _mark(user), "exp": int(time.time()) + TTL}, env.secret(), algorithm="HS256")
 
 
 def current_user(corgarr_session: str | None = Cookie(default=None), db: Session = Depends(get_db)) -> User:
@@ -44,8 +49,8 @@ def current_user(corgarr_session: str | None = Cookie(default=None), db: Session
     except jwt.PyJWTError:
         raise HTTPException(401, "Session expired")
     user = db.get(User, int(payload["sub"]))
-    if not user:
-        raise HTTPException(401, "Unknown user")
+    if not user or not hmac.compare_digest(str(payload.get("acc", "")), _mark(user)):
+        raise HTTPException(401, "Session expired")
     return user
 
 

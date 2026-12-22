@@ -1,9 +1,11 @@
 import { useQuery } from "@tanstack/react-query";
 import { useRef, useState, type FormEvent } from "react";
+import { Link } from "react-router-dom";
 import { api, type SeriesDetail, type SeriesSummary } from "../api";
-import { Badge, Button, Empty, ErrorNote, bytes, useAction } from "../ui";
+import { Badge, Button, Empty, ErrorNote, Loading, bytes, useAction } from "../ui";
+import { ActivityTabs } from "./Activity";
 
-type Pack = { id: number; infohash: string; name: string; state: string; file_count: number; matched: number; selected: number };
+type Pack = { id: number; infohash: string; name: string; state: string; file_count: number; matched: number; selected: number; running: number };
 type PackFile = {
   id: number; path: string; size: number; status: "indexed" | "selected" | "imported"; progress: number;
   parsed: { series: string | null; number: string | null; format: string | null };
@@ -60,9 +62,10 @@ function Files({ pack }: { pack: Pack }) {
         </select>
       </div>
       <ErrorNote error={files.error} />
+      {files.isLoading && <Loading />}
       {shown?.length === 0 && <p className="py-2 text-sm text-muted">No files in this view.</p>}
       <div className="max-h-[32rem] overflow-y-auto">
-        <table className="w-full">
+        <table className="stack w-full">
           <tbody>
             {shown?.map((f) => (
               <tr key={f.id}>
@@ -110,17 +113,17 @@ function IndexerSearch() {
     <>
       <h2>Search indexers</h2>
       <form className="flex gap-2" onSubmit={(e) => { e.preventDefault(); if (text.trim()) setQuery(text.trim()); }}>
-        <input className="flex-1" placeholder="Search Jackett, Prowlarr and nyaa for a pack" value={text} onChange={(e) => setText(e.target.value)} />
+        <input className="min-w-0 flex-1" aria-label="Search the indexers" placeholder="Search the indexers for a pack" value={text} onChange={(e) => setText(e.target.value)} />
         <Button disabled={!text.trim() || found.isFetching}>{found.isFetching ? "Searching…" : "Search"}</Button>
       </form>
       <ErrorNote error={found.error ?? load.error} />
       {found.data?.errors.map((e) => <ErrorNote key={e} error={new Error(e)} />)}
       {found.data && !found.isFetching && found.data.results.length === 0 && found.data.errors.length === 0 && (
-        <p className="mt-2 text-sm text-muted">No results for “{query}”. Indexers are added under Settings.</p>
+        <p className="mt-2 text-sm text-muted">No results for “{query}”. <Link className="text-primary underline" to="/settings#indexers">Check the indexers</Link></p>
       )}
       {!!found.data?.results.length && (
         <div className="mt-2 max-h-96 overflow-y-auto">
-          <table className="w-full">
+          <table className="stack w-full">
             <thead><tr><th>Release</th><th>Indexer</th><th>Size</th><th>Seeders</th><th /></tr></thead>
             <tbody>
               {found.data.results.map((r) => (
@@ -128,7 +131,7 @@ function IndexerSearch() {
                   <td className="break-all">{r.title}</td>
                   <td className="text-muted">{r.indexer}</td>
                   <td className="whitespace-nowrap text-muted">{r.size ? bytes(r.size) : ""}</td>
-                  <td className={r.seeders === 0 ? "text-error" : "text-muted"}>{r.seeders ?? ""}</td>
+                  <td data-label="Seeders" className={r.seeders === 0 ? "text-error" : "text-muted"}>{r.seeders ?? ""}</td>
                   <td className="text-right">
                     {r.loaded || loadedNow.includes(r.guid)
                       ? <Badge tone="good">Loaded</Badge>
@@ -156,7 +159,7 @@ export default function Packs() {
     setMagnet("");
     if (fileInput.current) fileInput.current.value = "";
   }), [["packs"]]);
-  const remove = useAction((id: number) => api(`/packs/${id}`, { method: "DELETE" }), [["packs"]]);
+  const remove = useAction((id: number) => api(`/packs/${id}`, { method: "DELETE" }), [["packs"], ["queue"], ["notices"], ["series"], ["wanted"]]);
 
   function submit(event: FormEvent) {
     event.preventDefault();
@@ -169,13 +172,13 @@ export default function Packs() {
 
   return (
     <>
-      <h1>Torrent packs</h1>
-      <p className="mt-1 text-sm text-muted">
-        A pack is loaded into qBittorrent with every file set to “do not download”. CorgArr indexes the file list and
-        turns on only the files the library needs.
+      <ActivityTabs />
+      <p className="text-sm text-muted">
+        A pack is a torrent CorgArr can pick single files from. It is loaded into qBittorrent with nothing downloading, and
+        only the files the library needs are switched on. Packs are also loaded by themselves when a search finds one.
       </p>
       <form onSubmit={submit} className="mt-4 flex flex-wrap items-center gap-2">
-        <input className="min-w-64 flex-1" placeholder="Magnet link" value={magnet} onChange={(e) => setMagnet(e.target.value)} />
+        <input className="min-w-0 flex-1 basis-60" placeholder="Magnet link" aria-label="Magnet link" value={magnet} onChange={(e) => setMagnet(e.target.value)} />
         <span className="text-sm text-muted">or</span>
         <input ref={fileInput} type="file" accept=".torrent" aria-label="Torrent file" />
         <Button tone="primary" disabled={add.isPending}>{add.isPending ? "Loading…" : "Load pack"}</Button>
@@ -185,12 +188,13 @@ export default function Packs() {
       <IndexerSearch />
 
       <h2>Loaded packs</h2>
-      {packs.data?.length === 0 && <Empty>No packs loaded. Add a magnet link or a .torrent file above.</Empty>}
+      {packs.isLoading && <Loading />}
+      {packs.data?.length === 0 && <Empty>No packs loaded. Search the indexers, or add a magnet link or .torrent file above.</Empty>}
       <div className="divide-y divide-line rounded border border-line empty:hidden">
         {packs.data?.map((p) => (
           <div key={p.id}>
             <div className="flex items-center gap-3 px-3 py-2">
-              <button className="min-w-0 flex-1 text-left" onClick={() => setOpen(open === p.id ? null : p.id)}>
+              <button className="min-w-0 flex-1 text-left" aria-expanded={open === p.id} onClick={() => setOpen(open === p.id ? null : p.id)}>
                 <div className="truncate text-sm font-medium">{p.name}</div>
                 <div className="text-xs text-muted">
                   {p.state === "loading"
@@ -199,8 +203,9 @@ export default function Packs() {
                 </div>
               </button>
               {p.state === "loading" && <Badge tone="busy">Loading</Badge>}
+              {p.state === "gone" && <Badge tone="bad">Not in qBittorrent</Badge>}
               <Button tone="danger" onClick={() => {
-                if (confirm(`Forget "${p.name}"? The torrent stays in qBittorrent.`)) remove.mutate(p.id);
+                if (confirm(`Forget "${p.name}"? The torrent stays in qBittorrent.${p.running ? ` ${p.running} running download(s) from it stop.` : ""}`)) remove.mutate(p.id);
               }}>Forget</Button>
             </div>
             {open === p.id && p.state !== "loading" && <Files pack={p} />}

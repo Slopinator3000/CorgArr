@@ -1,7 +1,7 @@
 import { QueryClient, QueryClientProvider, useQuery, useQueryClient } from "@tanstack/react-query";
 import { createContext, useContext, useState, type FormEvent } from "react";
 import { createRoot } from "react-dom/client";
-import { BrowserRouter, NavLink, Route, Routes } from "react-router-dom";
+import { createBrowserRouter, Link, Navigate, NavLink, Route, RouterProvider, Routes, useParams } from "react-router-dom";
 import { api, type User } from "./api";
 import "./index.css";
 import Collections from "./pages/Collections";
@@ -9,12 +9,12 @@ import Discover from "./pages/Discover";
 import Import from "./pages/Import";
 import Library from "./pages/Library";
 import Packs from "./pages/Packs";
-import Queue from "./pages/Queue";
+import { Blocked, History, Queue } from "./pages/Activity";
 import Requests from "./pages/Requests";
 import Series from "./pages/Series";
 import Settings from "./pages/Settings";
-import Wanted from "./pages/Wanted";
-import { Button, ErrorNote } from "./ui";
+import Wanted, { Upgrades } from "./pages/Wanted";
+import { Button, Count, ErrorNote, Loading } from "./ui";
 
 const UserContext = createContext<User>(null as unknown as User);
 export const useUser = () => useContext(UserContext);
@@ -42,38 +42,63 @@ function SignIn({ setup }: { setup: boolean }) {
         <h1>CorgArr</h1>
       </div>
       <p className="text-sm text-muted">{setup ? "Create the admin account." : "Sign in to continue."}</p>
-      <input placeholder="Username" value={username} onChange={(e) => setUsername(e.target.value)} autoFocus />
-      <input placeholder="Password" type="password" value={password} onChange={(e) => setPassword(e.target.value)} />
+      <input placeholder="Username" aria-label="Username" autoComplete="username" value={username} onChange={(e) => setUsername(e.target.value)} autoFocus />
+      <input placeholder="Password" aria-label="Password" type="password" autoComplete={setup ? "new-password" : "current-password"} value={password} onChange={(e) => setPassword(e.target.value)} />
       <Button tone="primary" disabled={!username || !password}>{setup ? "Create account" : "Sign in"}</Button>
       <ErrorNote error={error} />
     </form>
   );
 }
 
+type Notice = { level: "error" | "warning"; text: string; link: string; action: string };
+type Summary = { notices: Notice[]; requests: number; failed: number };
+
+/** What needs an admin's attention, on top of every page. */
+function Notices({ notices }: { notices: Notice[] }) {
+  if (!notices.length) return null;
+  return (
+    <ul aria-label="Needs attention" className="mb-5 divide-y divide-line rounded border border-line bg-dark text-sm">
+      {notices.map((n) => (
+        <li key={n.text} className={`flex flex-wrap items-center gap-x-3 gap-y-1 border-l-[3px] px-3 py-2 ${n.level === "error" ? "border-l-error" : "border-l-warning"}`}>
+          <span className="min-w-0 flex-1 basis-64 break-words">{n.text}</span>
+          <Link className="text-primary hover:underline" to={n.link}>{n.action}</Link>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+/** A page per series: windows and messages of one do not carry over to the next. */
+function SeriesPage() {
+  return <Series key={useParams().id} />;
+}
+
 function Shell({ user }: { user: User }) {
   const client = useQueryClient();
   const admin = user.role === "admin";
+  const summary = useQuery({ queryKey: ["notices"], queryFn: () => api<Summary>("/notices"), enabled: admin, refetchInterval: 20000 });
   // A full reload drops every cached answer of the old session and shows the sign-in page.
   const signOut = async () => { await api("/auth/logout", { method: "POST" }); client.clear(); window.location.assign("/"); };
   // Everyone lands on Discover and can follow their requests; the rest is for admins.
-  const links = [
-    ["/", "Discover"], ["/requests", "Requests"], ["/collections", "Collections"],
-    ...(admin ? [["/library", "Library"], ["/wanted", "Wanted"], ["/queue", "Queue"], ["/packs", "Packs"], ["/import", "Import"], ["/settings", "Settings"]] : []),
+  const links: [string, string, number?][] = [
+    ["/", "Discover"], ["/requests", "Requests", summary.data?.requests], ["/collections", "Collections"],
+    ...(admin ? [["/library", "Library"], ["/wanted", "Wanted"], ["/activity", "Activity", summary.data?.failed], ["/settings", "Settings"]] as [string, string, number?][] : []),
   ];
   return (
     <UserContext.Provider value={user}>
       <div className="flex min-h-screen flex-col md:flex-row">
         <aside className="flex shrink-0 flex-col border-line bg-dark max-md:border-b md:sticky md:top-0 md:h-screen md:w-60 md:border-r">
-          <div className="flex items-center gap-3 px-5 py-4">
+          <div className="flex items-center gap-3 px-5 py-4 max-md:py-2">
             <img src="/logo.svg" alt="" className="h-8 w-8" />
-            <span className="text-lg font-bold tracking-wide">CorgArr</span>
+            <span className="flex-1 text-lg font-bold tracking-wide">CorgArr</span>
+            <Button className="md:hidden" onClick={signOut}>Sign out</Button>
           </div>
-          <nav className="flex md:flex-col max-md:overflow-x-auto">
-            {links.map(([to, label]) => (
+          <nav aria-label="Main" className="flex max-md:flex-wrap max-md:px-3 md:flex-col">
+            {links.map(([to, label, count]) => (
               <NavLink key={to} to={to} end={to === "/"}
-                className={({ isActive }) => `border-brand px-5 py-3 text-[0.95rem] max-md:border-b-2 md:border-l-[3px] ${
+                className={({ isActive }) => `border-brand px-5 py-3 text-[0.95rem] max-md:border-b-2 max-md:px-2.5 max-md:py-2 max-md:text-sm md:border-l-[3px] ${
                   isActive ? "bg-hover text-brand" : "border-transparent text-muted hover:bg-hover hover:text-ink"}`}>
-                {label}
+                {label}{!!count && <Count n={count} />}
               </NavLink>
             ))}
           </nav>
@@ -82,22 +107,33 @@ function Shell({ user }: { user: User }) {
             <Button onClick={signOut}>Sign out</Button>
           </div>
         </aside>
-        <main className="min-w-0 flex-1 px-6 py-6">
+        <main className="min-w-0 flex-1 px-6 py-6 max-md:px-4">
           <div className="mx-auto max-w-6xl">
+            {admin && <Notices notices={summary.data?.notices ?? []} />}
             <Routes>
               <Route path="/" element={<Discover />} />
-              {admin && <Route path="/library" element={<Library />} />}
-              <Route path="/series/:id" element={<Series />} />
+              <Route path="/series/:id" element={<SeriesPage />} />
               <Route path="/requests" element={<Requests />} />
               <Route path="/collections" element={<Collections />} />
-              {admin && <Route path="/wanted" element={<Wanted />} />}
-              {admin && <Route path="/queue" element={<Queue />} />}
-              {admin && <Route path="/packs" element={<Packs />} />}
-              {admin && <Route path="/import" element={<Import />} />}
-              {admin && <Route path="/settings" element={<Settings />} />}
-              <Route path="*" element={<p className="text-muted">Page not found.</p>} />
+              {admin && (
+                <>
+                  <Route path="/library" element={<Library />} />
+                  <Route path="/library/import" element={<Import />} />
+                  <Route path="/wanted" element={<Wanted />} />
+                  <Route path="/wanted/upgrades" element={<Upgrades />} />
+                  <Route path="/activity" element={<Queue />} />
+                  <Route path="/activity/history" element={<History />} />
+                  <Route path="/activity/blocked" element={<Blocked />} />
+                  <Route path="/activity/packs" element={<Packs />} />
+                  <Route path="/settings" element={<Settings />} />
+                  {/* Addresses from before the menu was regrouped. */}
+                  <Route path="/import" element={<Navigate to="/library/import" replace />} />
+                  <Route path="/queue" element={<Navigate to="/activity" replace />} />
+                  <Route path="/packs" element={<Navigate to="/activity/packs" replace />} />
+                </>
+              )}
+              <Route path="*" element={<p className="text-muted">There is no such page. <Link className="text-primary hover:underline" to="/">Go to Discover</Link></p>} />
             </Routes>
-            <p className="mt-8 text-sm md:hidden"><Button onClick={signOut}>Sign out {user.username}</Button></p>
           </div>
         </main>
       </div>
@@ -108,7 +144,7 @@ function Shell({ user }: { user: User }) {
 function App() {
   const status = useQuery({ queryKey: ["auth-status"], queryFn: () => api<{ needs_setup: boolean }>("/auth/status") });
   const me = useQuery({ queryKey: ["me"], queryFn: () => api<User>("/auth/me"), retry: false });
-  if (status.isLoading || me.isLoading) return null;
+  if (status.isLoading || me.isLoading) return <div className="p-8"><Loading /></div>;
   if (status.error) return <div className="p-8"><ErrorNote error={status.error} /></div>;
   if (!me.data) return <SignIn setup={!!status.data?.needs_setup} />;
   return <Shell user={me.data} />;
@@ -116,10 +152,10 @@ function App() {
 
 const client = new QueryClient({ defaultOptions: { queries: { refetchOnWindowFocus: false, staleTime: 5_000 } } });
 
+const router = createBrowserRouter([{ path: "*", element: <App /> }]);
+
 createRoot(document.getElementById("root")!).render(
   <QueryClientProvider client={client}>
-    <BrowserRouter>
-      <App />
-    </BrowserRouter>
+    <RouterProvider router={router} />
   </QueryClientProvider>,
 );

@@ -3,12 +3,12 @@ import re
 
 import httpx
 
-from .base import USER_AGENT, EditionData, IssueData, Provider, SeriesData, SeriesResult
+from .base import USER_AGENT, EditionData, IssueData, Provider, SeriesData, SeriesResult, check_rest, note_refusal
 from .mangadex import volume_ranges
 from .mangaupdates import latest_chapter
 
 URL = "https://graphql.anilist.co"
-FIELDS = "id title { romaji english } startDate { year } chapters volumes coverImage { large } description(asHtml: false)"
+FIELDS = "id title { romaji english } synonyms startDate { year } chapters volumes coverImage { large } description(asHtml: false)"
 SEARCH = f"query ($q: String) {{ Page(perPage: 20) {{ media(search: $q, type: MANGA) {{ {FIELDS} }} }} }}"
 LIST = f"query ($sort: [MediaSort]) {{ Page(perPage: 24) {{ media(type: MANGA, sort: $sort, isAdult: false) {{ {FIELDS} }} }} }}"
 ONE = f"query ($id: Int) {{ Media(id: $id, type: MANGA) {{ {FIELDS} }} }}"
@@ -21,7 +21,9 @@ class AniList(Provider):
         self.http = httpx.Client(timeout=30, headers={"User-Agent": USER_AGENT})
 
     def _gql(self, query: str, variables: dict) -> dict:
+        check_rest("anilist", "AniList")
         r = self.http.post(URL, json={"query": query, "variables": variables})
+        note_refusal("anilist", "AniList", r)
         r.raise_for_status()
         return r.json()["data"]
 
@@ -63,4 +65,7 @@ class AniList(Provider):
                                 [str(c) for c in range(ranges[n][0], ranges[n][1] + 1)] if n in ranges else [])
                     for n in range(1, count + 1)]
         base["issue_count"] = len(issues)
-        return SeriesData(**base, issues=issues, editions=editions)
+        names = [m["title"].get("romaji"), m["title"].get("english"), *(n for n in m.get("synonyms") or [] if n.isascii())]
+        # Release names use plain Latin letters. Very short synonyms ("OP") would match other things.
+        aliases = [n for n in dict.fromkeys(names) if n and n != base["title"] and len(re.findall(r"[A-Za-z]", n)) >= 4]
+        return SeriesData(**base, issues=issues, editions=editions, aliases=aliases)

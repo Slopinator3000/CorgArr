@@ -1,7 +1,7 @@
 """Metron (metron.cloud) provider for comics. Needs a free account; the API uses basic auth."""
 import httpx
 
-from .base import USER_AGENT, IssueData, Provider, SeriesData, SeriesResult
+from .base import USER_AGENT, IssueData, Provider, SeriesData, SeriesResult, check_rest, note_refusal
 
 BASE = "https://metron.cloud/api"
 
@@ -13,7 +13,9 @@ class Metron(Provider):
         self.http = httpx.Client(timeout=30, auth=(username, password), headers={"User-Agent": USER_AGENT})
 
     def _get(self, url: str, **params) -> dict:
+        check_rest("metron", "Metron")
         r = self.http.get(url, params=params or None)
+        note_refusal("metron", "Metron", r)
         r.raise_for_status()
         return r.json()
 
