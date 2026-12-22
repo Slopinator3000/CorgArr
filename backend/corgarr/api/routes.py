@@ -159,11 +159,30 @@ def test_connections(db: Session = Depends(get_db), _: User = admin_dep):
         out["suwayomi"] = f"OK, {len(sw.sources())} source(s)"
         if flag(settings, "flaresolverr_enabled"):
             state = sw.flaresolverr_status()
-            out["flaresolverr"] = (f"Suwayomi has it enabled at {state['flareSolverrUrl']}"
-                                   if state.get("flareSolverrEnabled") else "Suwayomi did not accept it; save the Suwayomi settings again")
+            out["flaresolverr (in Suwayomi)"] = (f"enabled at {state['flareSolverrUrl']}"
+                                                 if state.get("flareSolverrEnabled") else "not accepted; save the Suwayomi settings again")
     except Exception as exc:
         out["suwayomi"] = f"Failed: {safe_error(exc)}"
+    if flag(settings, "flaresolverr_enabled"):
+        out["flaresolverr (reachable)"] = _flaresolverr_ping(settings.get("flaresolverr_url", ""))
     return out
+
+
+def _flaresolverr_ping(url: str) -> str:
+    """Ask FlareSolverr itself whether it is up. It answers its root with a ready message."""
+    import httpx
+
+    url = url.strip().rstrip("/")
+    if not url:
+        return "No address set"
+    try:
+        r = httpx.get(url, timeout=15)
+        body = r.json() if r.headers.get("content-type", "").startswith("application/json") else {}
+        if body.get("msg"):
+            return f"OK, {body['msg']}" + (f" (v{body['version']})" if body.get("version") else "")
+        return f"Reached, but it did not answer as FlareSolverr (HTTP {r.status_code})"
+    except Exception as exc:
+        return f"Cannot reach {url}: {safe_error(exc)}. Is FlareSolverr on the same Docker network as CorgArr?"
 
 
 class ProfileBody(BaseModel):

@@ -311,3 +311,25 @@ def test_flaresolverr_settings_push_to_suwayomi():
     import pytest
     with pytest.raises(SuwayomiError, match="address"):
         sw.apply_flaresolverr({"flaresolverr_enabled": "true", "flaresolverr_url": " "})
+
+
+def test_flaresolverr_ping(monkeypatch):
+    import httpx
+
+    from corgarr.api import routes
+
+    def ready(url, timeout):
+        return httpx.Response(200, json={"msg": "FlareSolverr is ready!", "version": "3.3.21"},
+                              request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(routes.__dict__["_flaresolverr_ping"].__globals__["httpx"] if False else __import__("httpx"), "get", ready)
+    assert routes._flaresolverr_ping("http://fs:8191/").startswith("OK, FlareSolverr is ready!")
+    assert "v3.3.21" in routes._flaresolverr_ping("http://fs:8191")
+    assert routes._flaresolverr_ping("") == "No address set"
+
+    def refuse(url, timeout):
+        raise httpx.ConnectError("Connection refused")
+
+    monkeypatch.setattr(__import__("httpx"), "get", refuse)
+    msg = routes._flaresolverr_ping("http://fs:8191")
+    assert "Cannot reach http://fs:8191" in msg and "same Docker network" in msg

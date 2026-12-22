@@ -33,7 +33,7 @@ function SettingsForm({ groups, test }: { groups: string[]; test?: "qbittorrent"
   }, [saved.data]);
   const save = useAction(() => api("/settings", { method: "PUT", body: form }), [["settings"]]);
   const check = useAction(() => api<Record<string, string>>("/settings/test"));
-  const result = test && (check.data as Record<string, string> | undefined)?.[test];
+  const results = test ? Object.entries((check.data as Record<string, string> | undefined) ?? {}).filter(([k]) => k === test || k.startsWith("flaresolverr")) : [];
   return (
     <form onSubmit={(e) => { e.preventDefault(); save.mutate(); }}>
       {groups.map((group) => (
@@ -61,8 +61,15 @@ function SettingsForm({ groups, test }: { groups: string[]; test?: "qbittorrent"
         <Button tone="primary" disabled={save.isPending}>Save</Button>
         {test && <Button type="button" disabled={check.isPending} onClick={() => check.mutate()}>{check.isPending ? "Testing…" : "Test connection"}</Button>}
         {save.isSuccess && <span className="text-sm text-success">Saved.</span>}
-        {result && <span className={`text-sm ${result.startsWith("OK") ? "text-success" : "text-error"}`}>{result}</span>}
       </div>
+      {results.length > 0 && (
+        <ul className="mt-2 text-sm">
+          {results.map(([name, value]) => (
+            <li key={name}><span className="text-muted">{name}:</span>{" "}
+              <span className={/^(OK|enabled)/.test(value) ? "text-success" : "text-error"}>{value}</span></li>
+          ))}
+        </ul>
+      )}
       <ErrorNote error={saved.error ?? save.error ?? check.error} />
     </form>
   );
