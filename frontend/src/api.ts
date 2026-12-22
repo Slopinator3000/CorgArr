@@ -31,8 +31,12 @@ export type Issue = {
   monitored: boolean; have: string | null; downloading: boolean;
 };
 export type Edition = { id: number; format: string; title: string; number: string | null; issue_ids: number[]; have: boolean; version: string | null; in_pack: boolean };
+export type SourceLink = {
+  state: "wanted" | "auto" | "hand" | "unsure" | "none" | "off" | null; looking: boolean; note: string | null;
+  options: { source: string; manga_id: number; title: string; why: string; covers: number }[];
+};
 export type SeriesDetail = SeriesSummary & { description: string | null; profile: Profile; issues: Issue[]; editions: Edition[];
-  monitor_new: boolean; file_count: number; refreshed: string | null; requests: OwnRequest[];
+  monitor_new: boolean; file_count: number; refreshed: string | null; requests: OwnRequest[]; link: SourceLink | null;
 };
 export type RequestStatus = "pending" | "approved" | "denied" | "available";
 export type OwnRequest = { id: number; status: RequestStatus; issue_id: number | null; edition_id: number | null };

@@ -52,6 +52,8 @@ DEFAULTS: dict[str, str] = {
     "flaresolverr_enabled": "false",
     "flaresolverr_url": "http://flaresolverr:8191",
     "flaresolverr_timeout": "60",
+    # Look for new series on the installed sources, for what torrents do not bring.
+    "suwayomi_auto_link": "true",
     # Search the indexers for packs when a monitored issue is in no loaded pack.
     "indexer_auto_search": "true",
     "auto_approve": "false",

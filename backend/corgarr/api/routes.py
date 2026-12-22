@@ -17,7 +17,7 @@ from ..metadata import base as metadata
 from ..metadata import combined
 from ..importer import library_import
 from ..models import (FORMATS, Blocked, Collection, CollectionEntry, Edition, FormatProfile, Grab, History, Indexer, Issue,
-                      LibraryFile, Request, Series, SeriesSearch, Torrent, TorrentFile, User, log)
+                      LibraryFile, Request, Series, SeriesSearch, SeriesSearch, Torrent, TorrentFile, User, log)
 from ..models import naive_now, sort_key
 from ..parsing.filename import normalize
 from ..sources import blocklist, indexers, qbittorrent, suwayomi, torrent_packs
@@ -429,6 +429,9 @@ def _series_detail(db: Session, s: Series, user: User | None = None) -> dict:
         LibraryFile.issue_id.in_(list(cov) or [-1]) | LibraryFile.edition_id.in_([e.id for e in s.editions] or [-1])).count()
     return _series_summary(db, s) | {
         "file_count": file_count,
+        # For admins: how the link to a Suwayomi source came about, or what there is to choose from.
+        "link": None if user and user.role != "admin" else
+        {"state": s.link_state, "looking": s.id in tasks.linking, "note": None, "options": []} | (s.link_info or {}),
         "description": s.description, "monitor_new": bool(s.monitor_new),
         "refreshed": s.refreshed.isoformat() if s.refreshed else None,
         "requests": [{"id": q.id, "status": q.status, "issue_id": q.issue_id, "edition_id": q.edition_id} for q in asked],
@@ -471,7 +474,7 @@ def _create_series(db: Session, provider: str, provider_id: str, monitor: str, c
     data = _upstream(metadata.fetch_recent, source, provider_id)
     series = Series(kind=data.kind, title=data.title, provider=provider, provider_id=provider_id,
                     monitored=monitor != "none", monitor_new=monitor != "none", refreshed=naive_now(),
-                    refreshed_full=naive_now(), source_issue_count=data.issue_count)
+                    refreshed_full=naive_now(), source_issue_count=data.issue_count, link_state="wanted")
     db.add(series)
     try:
         db.flush()
@@ -536,9 +539,9 @@ def patch_series(series_id: int, body: SeriesPatch, db: Session = Depends(get_db
     if body.profile_id is not None:
         series.profile_id = _or_404(db.get(FormatProfile, body.profile_id), "Profile").id
     if body.suwayomi_manga_id is not None:
-        series.suwayomi_manga_id = body.suwayomi_manga_id
+        series.suwayomi_manga_id, series.link_state, series.link_info = body.suwayomi_manga_id, "hand", None
     if body.unlink_suwayomi:
-        series.suwayomi_manga_id = None
+        series.suwayomi_manga_id, series.link_state, series.link_info = None, "off", None
     db.flush()
     engine.refresh_requests(db, series)
     db.commit()
@@ -996,6 +999,9 @@ def _approve(db: Session, req: Request) -> None:
     series.monitored = True
     for issue in targets:
         issue.monitored = True
+    if not series.suwayomi_manga_id and series.link_state in (None, "none"):
+        series.link_state, series.link_checked = "wanted", None
+    db.query(SeriesSearch).filter_by(series_id=series.id).delete()  # the indexers are asked again for what is new
     req.status = "approved"
     for other in _same_scope(db, req).filter(Request.status == "pending"):
         other.status = "approved"  # others asked for the same thing
@@ -1233,7 +1239,16 @@ def sw_extension_action(body: ExtensionAction, db: Session = Depends(get_db), _:
     if body.action not in ("install", "uninstall", "update"):
         raise HTTPException(422, "Action must be install, uninstall or update")
     _upstream(_sw(db).update_extension, body.pkg_name, body.action)
+    if body.action == "install":  # what was not found before may be on this one
+        db.query(Series).filter_by(link_state="none").update({"link_checked": None})
+        db.commit()
     return {"ok": True}
+
+
+@router.get("/suwayomi/sources")
+def sw_sources(kind: str | None = None, db: Session = Depends(get_db), _: User = admin_dep):
+    """Installed sources with what each is used for. kind keeps those for comics or for manga."""
+    return _upstream(suwayomi.sources_for, _sw(db), get_settings(db), kind)
 
 
 def _source_kinds(db: Session) -> dict[str, str]:
@@ -1246,19 +1261,18 @@ def _source_kinds(db: Session) -> dict[str, str]:
         return {}
 
 
-@router.get("/suwayomi/sources")
-def sw_sources(kind: str | None = None, db: Session = Depends(get_db), _: User = admin_dep):
-    """Installed sources with what each is used for. kind keeps those for comics or for manga."""
-    kinds = _source_kinds(db)
-    out = []
-    for source in _upstream(_sw(db).sources):
-        if str(source["id"]) == "0":  # Suwayomi's local folder source
-            continue
-        used_for = kinds.get(str(source["id"]), "both")
-        if kind and used_for not in (kind, "both"):
-            continue
-        out.append(source | {"kind": used_for})
-    return out
+@router.post("/series/{series_id}/suwayomi/find")
+def sw_find(series_id: int, db: Session = Depends(get_db), _: User = admin_dep):
+    """Look for the series on the installed sources now, in the background."""
+    series = _or_404(db.get(Series, series_id), "Series")
+    if series.suwayomi_manga_id:
+        raise HTTPException(409, "This series is linked already")
+    if not _upstream(suwayomi.sources_for, _sw(db), get_settings(db), series.kind):
+        raise HTTPException(409, f"No source is installed for {'manga' if series.kind == 'manga' else 'comics'}")
+    if not series.issues:
+        raise HTTPException(409, "Nothing is known to look for: the series has no chapters or issues yet")
+    tasks.find_link(series.id)
+    return {"ok": True}
 
 
 class SourceKind(BaseModel):
@@ -1289,7 +1303,7 @@ def _chapters(db: Session, series: Series) -> list[dict]:
     busy = {g.ref for g in db.query(Grab).filter_by(source="suwayomi", status="pending", series_id=series.id)}
     rows, seen = [], set()
     for ch in sorted(_upstream(sw.fetch_chapters, series.suwayomi_manga_id), key=lambda c: (c["chapterNumber"], c["sourceOrder"])):
-        issue = by_sort.get(float(ch["chapterNumber"]))
+        issue = by_sort.get(suwayomi.issue_number(series, ch))
         duplicate = bool(issue) and issue.id in seen  # another scanlation of a chapter listed above
         if issue:
             seen.add(issue.id)

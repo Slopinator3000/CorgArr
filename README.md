@@ -29,7 +29,7 @@ Then, under **Settings**:
 1. **Download client**: qBittorrent's Web UI address, username and password. Behind a VPN container, use that container's name and the port qBittorrent listens on inside it, and put CorgArr on the same Docker network (see the comments in `docker-compose.yml`).
 2. **Path mapping**: mount qBittorrent's download folder into CorgArr (the `/downloads` line in `docker-compose.yml`) and tell CorgArr how the paths line up, for example `/data/torrents=>/downloads`.
 3. **Metadata**: a ComicVine API key (free) or a Metron account for comics. Manga uses AniList, MangaUpdates and MangaDex and needs no key.
-4. **Suwayomi extensions**: add the index URL of an extension repository, then install sources. Suwayomi ships with none.
+4. **Suwayomi extensions**: add the index URL of an extension repository, then install sources. Suwayomi ships with none. CorgArr then finds requested series on them by itself and asks you when it is not sure.
 5. **FlareSolverr** (optional): a source behind Cloudflare's bot check needs FlareSolverr. Run your own (see the commented service in `docker-compose.yml`), then enter its address under Settings, Suwayomi. CorgArr pushes it into the built-in Suwayomi; it does not bundle FlareSolverr.
 
 ## Discover and requests

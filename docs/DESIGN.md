@@ -51,6 +51,7 @@ One word per thing, in the app and in the documents.
 - Best format first. A release is used if it gives a wanted issue a better format than it has.
 - Upgrades follow the format profile. With **Ask before replacing files** on, upgrades wait on Wanted until an admin starts them; missing issues still download.
 - A file must be of the right series: the title, the run's year, and annual or not annual all have to agree. A name that covers a range of issues is not matched to its first one.
+- A series is linked to a Suwayomi source by itself only when the name and something else agree: the author, the year of a comic, or a chapter list that fits. A wrong link downloads the wrong book, so in doubt an admin chooses.
 - Blocked releases are never chosen automatically.
 - A search a person starts runs at once and asks the indexers. The scheduled one asks them at most twice a day per series, and stops loading packs for a series after four that gave nothing.
 

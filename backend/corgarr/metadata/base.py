@@ -45,6 +45,7 @@ class SeriesData(SeriesResult):
     issues: list[IssueData] = field(default_factory=list)
     editions: list[EditionData] = field(default_factory=list)
     aliases: list[str] = field(default_factory=list)  # other names it is released under
+    authors: str | None = None
 
 
 class RateLimited(RuntimeError):
@@ -166,6 +167,8 @@ def apply(db: Session, series: Series, data: SeriesData, monitor_new: bool) -> N
     """Upsert provider data into a series. What a person changed, removed or set by hand stays that way."""
     series.title, series.year = data.title, data.year
     series.publisher, series.description, series.cover_url = data.publisher, data.description, data.cover_url
+    if data.authors:
+        series.authors = data.authors
     if data.aliases:
         series.aliases = "\n".join(data.aliases)
     by_number = {i.number: i for i in series.issues}

@@ -200,7 +200,7 @@ export default function Series() {
   const keys = [["series", id!], ["series"]];
   const series = useQuery({
     queryKey: ["series", id], queryFn: () => api<SeriesDetail>(`/series/${id}`),
-    refetchInterval: (q) => (q.state.data?.issues.some((i) => i.downloading) ? 5000 : 15000),
+    refetchInterval: (q) => (q.state.data?.link?.looking ? 3000 : q.state.data?.issues.some((i) => i.downloading) ? 5000 : 15000),
   });
   const profiles = useQuery({ queryKey: ["profiles"], queryFn: () => api<Profile[]>("/profiles") });
   const patch = useAction((body: object) => api(`/series/${id}`, { method: "PATCH", body }), keys);
@@ -273,7 +273,8 @@ export default function Series() {
                   onClick={() => search.mutate()}>{searching === "series" ? "Searching…" : "Search automatically"}</Button>
                 <Button title="See every release and choose yourself" onClick={() => setPicking("series")}>Choose a release</Button>
                 <Button title="Link this series to a Suwayomi source, or download from the linked one" onClick={() => setLinking(true)}>
-                  {s.suwayomi_manga_id ? "Suwayomi source" : "Link a Suwayomi source"}
+                  {s.suwayomi_manga_id ? "Suwayomi source" : s.link?.looking ? "Looking on the sources…"
+                    : s.link?.state === "unsure" ? `Choose the source (${s.link.options.length} found)` : "Link a Suwayomi source"}
                 </Button>
                 <Button disabled={refresh.isPending} onClick={() => refresh.mutate()}>{refresh.isPending ? "Refreshing…" : "Refresh metadata"}</Button>
                 <Button tone="danger" onClick={() => setRemoving(removing ? null : "keep")}>Remove</Button>

@@ -1,7 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { useState, type FormEvent } from "react";
 import { Link } from "react-router-dom";
-import { api } from "../api";
+import { api, type SourceLink } from "../api";
 import { Badge, Button, Empty, ErrorNote, Loading, post, useAction } from "../ui";
 
 export type Source = { id: string; displayName: string; kind: "comic" | "manga" | "both" };
@@ -53,10 +53,11 @@ export function SourceSearch({ kind, title, onPick, picking, action = "Link" }: 
 }
 
 /** The Suwayomi window of a series: its linked source and the chapters that source has. */
-export default function SuwayomiTab({ series }: { series: { id: number; kind: string; title: string; suwayomi_manga_id: number | null; monitored: boolean } }) {
+export default function SuwayomiTab({ series }: { series: { id: number; kind: string; title: string; suwayomi_manga_id: number | null; monitored: boolean; link: SourceLink | null } }) {
   const keys = [["series", String(series.id)], ["sw-chapters", String(series.id)], ["queue"]];
   const unit = series.kind === "manga" ? "chapter" : "issue";
   const link = useAction((id: number) => api(`/series/${series.id}`, { method: "PATCH", body: { suwayomi_manga_id: id } }), keys);
+  const find = useAction(() => post(`/series/${series.id}/suwayomi/find`), keys);
   const unlink = useAction(() => api(`/series/${series.id}`, { method: "PATCH", body: { unlink_suwayomi: true } }), keys);
   const chapters = useQuery({
     queryKey: ["sw-chapters", String(series.id)],
@@ -66,6 +67,7 @@ export default function SuwayomiTab({ series }: { series: { id: number; kind: st
   });
   const download = useAction((ids: number[] | void) => post(`/series/${series.id}/suwayomi/download`, ids ? { chapter_ids: ids } : {}), keys);
 
+  const info = series.link;
   if (!series.suwayomi_manga_id) {
     return (
       <>
@@ -73,8 +75,30 @@ export default function SuwayomiTab({ series }: { series: { id: number; kind: st
           Suwayomi downloads single {unit}s straight from websites, without torrents. Link this series to its page on one
           of your sources. Ticked {unit}s that are missing then download from it by themselves.
         </p>
+        <div className="mb-4 flex flex-wrap items-center gap-3 rounded border border-line bg-dark/60 p-3 text-sm">
+          <span role="status" className="min-w-0 flex-1 basis-64">
+            {info?.looking ? "Looking on your sources. This can take a few minutes; you can close this window."
+              : info?.state === "unsure" ? "These have the right name, but something does not agree. Choose one if it is the right book:"
+              : info?.state === "none" ? "CorgArr looked and found no title with this name on your sources."
+              : info?.state === "wanted" ? "CorgArr looks for it by itself when it searches and torrents do not have what is missing."
+              : info?.state === "off" ? "You unlinked this series, so CorgArr does not link it by itself."
+              : "CorgArr can compare the name, author and chapters on every installed source."}
+          </span>
+          <Button tone="primary" disabled={find.isPending || info?.looking} onClick={() => find.mutate()}>{info?.looking ? "Looking…" : "Find automatically"}</Button>
+          {!info?.looking && !!info?.options.length && (
+            <ul className="basis-full">
+              {info.options.map((o) => (
+                <li key={o.manga_id} className="flex flex-wrap items-center gap-2 border-t border-line py-1.5">
+                  <span className="min-w-0 flex-1 basis-48 break-words">{o.title} <span className="text-muted">on {o.source}: {o.why}. Has {o.covers} missing {unit}(s).</span></span>
+                  <Button disabled={link.isPending} onClick={() => link.mutate(o.manga_id)}>Link</Button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+        <p className="mb-2 text-sm font-medium">Or search a source yourself</p>
         <SourceSearch kind={series.kind} title={series.title} onPick={(id) => link.mutate(id)} picking={link.isPending} />
-        <ErrorNote error={link.error} />
+        <ErrorNote error={link.error ?? find.error} />
       </>
     );
   }
@@ -93,6 +117,7 @@ export default function SuwayomiTab({ series }: { series: { id: number; kind: st
         </Button>
         <Button onClick={() => { if (confirm("Unlink this series from its Suwayomi source?")) unlink.mutate(); }}>Unlink</Button>
       </div>
+      {info?.state === "auto" && info.note && <p className="mt-2 text-sm text-muted">Linked by CorgArr to {info.note}. Wrong book? Press Unlink.</p>}
       <ErrorNote error={chapters.error ?? download.error ?? unlink.error} />
       {unmatched > 0 && (
         <p className="mt-2 text-sm text-warning">

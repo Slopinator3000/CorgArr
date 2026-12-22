@@ -14,7 +14,7 @@ from ..decision import engine
 from ..importer import convert, pipeline
 from ..metadata import base as metadata
 from ..models import Edition, Grab, Issue, Series, Torrent, TorrentFile, log, naive_now
-from ..sources import blocklist, indexers, qbittorrent, suwayomi, torrent_packs
+from ..sources import blocklist, indexers, linker, qbittorrent, suwayomi, torrent_packs
 from ..util import safe_error
 
 logger = logging.getLogger("corgarr.jobs")
@@ -138,8 +138,112 @@ def _single(only: set[int] | None) -> int | None:
     return next(iter(only)) if only and len(only) == 1 else None
 
 
+# Linking to a Suwayomi source ----------------------------------------------------------
+LINK_AGAIN = {"wanted": timedelta(hours=6), "none": timedelta(days=3)}  # after sources failed; after nothing was found
+PACK_FIRST = timedelta(minutes=30)  # how long a pack that was just loaded may take to show its files
+linking: set[int] = set()  # series being looked for right now
+
+
+def _link_due(db: Session, settings: dict[str, str], series: Series) -> bool:
+    """Whether to look for this series on the sources by itself. Torrents, with their better formats, go first."""
+    if series.suwayomi_manga_id or series.link_state not in LINK_AGAIN or not flag(settings, "suwayomi_auto_link"):
+        return False
+    if series.link_checked and naive_now() - series.link_checked < LINK_AGAIN[series.link_state]:
+        return False
+    return not db.query(Torrent).filter(Torrent.for_series == series.id, Torrent.state == "loading",
+                                        Torrent.added > naive_now() - PACK_FIRST).count()
+
+
+def link_series(series_id: int, force: bool = False) -> bool:
+    """Find a series on the installed sources and link it. force: a person asked. True when it was linked.
+
+    Sources are asked without the job lock; they can take minutes.
+    """
+    with SessionLocal() as db:
+        settings, series = get_settings(db), db.get(Series, series_id)
+        sw = suwayomi.from_settings(settings)
+        if not sw or not series or series.suwayomi_manga_id or not (force or _link_due(db, settings, series)):
+            return False
+        cov = engine.coverage(db, series, include_pending=not force)
+        ids = set(cov) if force else engine.wanted_ids(series)
+        missing = {i.sort for i in series.issues if i.id in ids and i.sort is not None and cov.get(i.id, -1) == -1}
+        if not missing:
+            return False
+        want = linker.Wanted(series.kind, series.names, series.year, series.authors, missing,
+                             max((i.sort for i in series.issues if i.sort is not None), default=0))
+        title = series.title
+        try:
+            sources = suwayomi.sources_for(sw, settings, series.kind)
+        except Exception as exc:
+            _log_once(db, f"Suwayomi could not be asked for '{title}': {safe_error(exc)}")
+            return False
+    if not sources or (series_id in linking and not force):  # find_link has marked it already
+        return False
+    linking.add(series_id)
+    try:
+        # English first, then sources for several languages, and none that serve another language only.
+        order = {"en": 0, "all": 1}
+        found = linker.search(sw, sorted((s for s in sources if s.get("lang", "all") in order), key=lambda s: order[s.get("lang", "all")]), want)
+        with _lock, SessionLocal() as db:
+            return _save_link(db, series_id, found, len(missing))
+    finally:
+        linking.discard(series_id)
+
+
+def _save_link(db: Session, series_id: int, found: "linker.Outcome", missing: int) -> bool:
+    series = db.get(Series, series_id)
+    if not series or series.suwayomi_manga_id:
+        return False  # removed, or linked by a person meanwhile
+    unit = "chapter" if series.kind == "manga" else "issue"
+    series.link_checked, best = naive_now(), found.best
+    if best and db.query(Series).filter_by(suwayomi_manga_id=best.manga_id).count():
+        best.sure, best.why, best = False, "another series is linked to it already", None
+    for message in found.errors:
+        _log_once(db, f"Looking for '{series.title}' on the sources: {message}")
+    if best:
+        note = f"“{best.title}” on {best.source}: {best.why}, {best.covers} of {missing} missing {unit}(s)"
+        series.suwayomi_manga_id, series.link_state, series.link_info = best.manga_id, "auto", {"note": note, "options": []}
+        log(db, "series", f"Linked '{series.title}' to {note}")
+    elif found.options:
+        series.link_state = "unsure"
+        series.link_info = {"note": None, "options": [m.as_dict() for m in found.options[:8]]}
+        log(db, "series", f"Found '{series.title}' on the sources, but not surely enough to link it. Choose on its page.")
+    else:
+        # A source that failed may have it, so that is asked again sooner.
+        series.link_state, series.link_info = ("wanted" if found.errors else "none"), None
+    db.commit()
+    return bool(best)
+
+
+def find_link(series_id: int) -> None:
+    """The same, started by a person, in the background."""
+    if series_id in linking:
+        return
+    linking.add(series_id)  # at once, so that the page shows it
+
+    def run() -> None:
+        try:
+            if link_series(series_id, force=True):
+                library_changed(series_id)
+        except Exception:
+            logger.exception("linking failed for series %s", series_id)
+        finally:
+            linking.discard(series_id)
+
+    threading.Thread(target=run, daemon=True).start()
+
+
 def _search(series_id: int, lock, only: set[int] | None = None, force: bool = False, upgrades: bool = False,
-            problems: list[str] | None = None) -> tuple[int, int]:
+            problems: list[str] | None = None, link: bool = False) -> tuple[int, int]:
+    """Search one series. link: when torrents brought nothing for what is missing, find it on a Suwayomi source."""
+    started, loaded = _search_known(series_id, lock, only, force, upgrades, problems)
+    if link and not loaded and link_series(series_id):
+        started += _search_known(series_id, lock, only, False, upgrades, problems)[0]
+    return started, loaded
+
+
+def _search_known(series_id: int, lock, only: set[int] | None = None, force: bool = False, upgrades: bool = False,
+                  problems: list[str] | None = None) -> tuple[int, int]:
     """Search one series. Returns (downloads started, packs loaded); problems collects sources that failed.
 
     The job lock is taken twice, briefly. Sources are asked without it, so a slow one holds up
@@ -223,7 +327,7 @@ def search_wanted(force: bool = False, series_ids: set[int] | None = None, progr
     total = {"grabbed": 0, "loaded": 0, "failed": 0, "series": len(ids)}
     for n, series_id in enumerate(ids, 1):
         try:
-            started, loaded = _search(series_id, lambda: _lock, force=force)
+            started, loaded = _search(series_id, lambda: _lock, force=force, link=True)
             total["grabbed"] += started
             total["loaded"] += loaded
         except Exception as exc:

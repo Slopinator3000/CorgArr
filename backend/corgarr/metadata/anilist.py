@@ -19,7 +19,7 @@ LISTS = (("trending", "Trending manga", "sort: TRENDING_DESC"), ("popular", "Pop
 DISCOVER = "query ($since: FuzzyDateInt) { " + " ".join(
     f"{key}: Page(perPage: 24) {{ media({LISTED}, {rule}) {{ {FIELDS} }} }}" for key, _, rule in LISTS) + " }"
 GENRE = f"query ($genre: String) {{ Page(perPage: 48) {{ media({LISTED}, genre: $genre, sort: POPULARITY_DESC) {{ {FIELDS} }} }} }}"
-ONE = f"query ($id: Int) {{ Media(id: $id, type: MANGA) {{ {FIELDS} }} }}"
+ONE = f"query ($id: Int) {{ Media(id: $id, type: MANGA) {{ {FIELDS} staff(perPage: 8) {{ edges {{ role node {{ name {{ full }} }} }} }} }} }}"
 
 
 class AniList(Provider):
@@ -79,4 +79,7 @@ class AniList(Provider):
         names = [m["title"].get("romaji"), m["title"].get("english"), *(n for n in m.get("synonyms") or [] if n.isascii())]
         # Release names use plain Latin letters. Very short synonyms ("OP") would match other things.
         aliases = [n for n in dict.fromkeys(names) if n and n != base["title"] and len(re.findall(r"[A-Za-z]", n)) >= 4]
-        return SeriesData(**base, issues=issues, editions=editions, aliases=aliases)
+        staff = (m.get("staff") or {}).get("edges") or []
+        makers = [e["node"]["name"]["full"] for e in staff if re.search(r"story|art|original", e["role"], re.I)
+                  and not re.search(r"assist|translat|letter", e["role"], re.I)]
+        return SeriesData(**base, issues=issues, editions=editions, aliases=aliases, authors=", ".join(dict.fromkeys(makers)) or None)

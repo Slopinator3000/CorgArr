@@ -73,6 +73,13 @@ class Series(Base):
     profile_id: Mapped[int | None] = mapped_column(ForeignKey("format_profiles.id"), nullable=True)
     suwayomi_manga_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     aliases: Mapped[str | None] = mapped_column(Text, nullable=True)  # other names, one per line
+    authors: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # How the link to a Suwayomi source stands. wanted: to be looked for. auto: CorgArr linked it. hand: a person
+    # did. unsure: a person has to choose. none: not found. off: a person unlinked it. Empty: from before this
+    # was kept; such a series is left alone until someone asks.
+    link_state: Mapped[str | None] = mapped_column(String(8), nullable=True)
+    link_info: Mapped[dict | None] = mapped_column(JSON, nullable=True)  # {"note", "options"}
+    link_checked: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     dropped_editions: Mapped[str | None] = mapped_column(Text, nullable=True)  # source keys an admin removed, one per line
 
     profile: Mapped[FormatProfile | None] = relationship()

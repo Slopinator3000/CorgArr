@@ -46,7 +46,7 @@ flowchart TD
 
 - **Request.** Any user picks a series on Discover, or an issue or collected edition on a series page, and presses Request. A new series is created at once, not monitored, and the request waits. For an admin, or with auto-approve on, it is approved straight away. Asking again while a request is open returns that request; after a denial it is put to the admins again. What CorgArr looks for already is approved at once. `[api/routes.py: create_request]`
 - **Direct add.** An admin adds it on Library or Discover and chooses what to look for: all issues, only new ones, or nothing yet.
-- **Discover and link.** An admin adds it and links a Suwayomi source in one step.
+- **Discover and link.** An admin adds it and links a Suwayomi source in one step. Without that, CorgArr finds the source by itself, see section 5.
 - **Import.** An admin matches folders already on disk. The files move into the series folder and count as on disk. `[importer/library_import.py]`
 
 Creating a series fetches its issues and, for manga, its volumes. MangaDex supplies which chapters a volume holds where its data is consistent; otherwise an admin sets it. MangaUpdates gives the chapter count of a running series.
@@ -98,6 +98,16 @@ A release titled by volume counts only for volumes whose contents are set. All o
 The scheduled search stops loading packs for a series after four that gave it nothing; a person can still load more.
 
 Once the file list is indexed, step 3 runs again for the series, and for the one issue an Automatic search was started for. `[sources/indexers.py, parsing/release.py]`
+
+**Finding a series on Suwayomi.** When the torrent search brought nothing for issues that are missing, CorgArr looks for the series on the installed sources that serve its kind, English ones first. Torrents go first because a source has single chapters only, and once a series is linked its chapters are taken from there. A pack that was just loaded gets half an hour to show its files. `[sources/linker.py, jobs/tasks.py: link_series]`
+
+- A title counts only if it is one of the series' names; case, accents, punctuation, spaces and the spelling of long Japanese vowels do not matter. Words in brackets such as "Colored" make it another book.
+- It is linked if the author agrees and the chapter list is plausible. If the author is not known, the title has to be the main or Japanese name, the only one like it on that source, and the chapter list has to fit.
+- A comic is linked if the title names the very year the run began; Amazing Spider-Man began anew in 2014 and in 2015. If both ComicVine and the source name the makers, one has to be the same. A title without a year, or a year off, is for an admin to choose. Annuals and collections listed among the issues do not count as issues.
+- Of several sure ones, the source with most of the missing chapters is linked.
+- Anything less sure is not linked. It shows as a notice, and an admin chooses on the series page.
+- Not found is tried again after three days, or when an extension is installed; a source that failed, after six hours.
+- This covers series added or approved from this version on. For older ones, and to look at once, press **Find automatically** in the Suwayomi window. A series a person unlinked is left alone. The whole can be turned off under Settings, Suwayomi.
 
 ### 6. Packs
 

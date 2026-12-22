@@ -42,16 +42,25 @@ def find_series(db: Session, parsed: Parsed) -> Series | None:
 
 
 def _right_run(series: Series, issue: Issue, parsed: Parsed) -> bool:
-    """Whether a file's year fits this issue: near its release, or naming the run's first year.
+    """Whether a file's year fits this issue: the year it came out, or the run's first year.
 
     Batman 001 (2016) is not issue 1 of the run that began in 2011. Manga chapters have no
     release dates here and are printed years later, so they are not checked.
     """
-    released = int(issue.release_date[:4]) if (issue.release_date or "")[:4].isdigit() else None
-    if series.kind != "comic" or not released:
+    if series.kind != "comic" or not _years_of(issue.release_date):
         return True
-    years = [y for y in (parsed.year, parsed.folder_year) if y]
-    return not years or any(abs(y - start) <= 1 for y in years for start in (released, series.year or released))
+    years = {y for y in (parsed.year, parsed.folder_year) if y}
+    first = min((i.release_date for i in series.issues if _years_of(i.release_date)), default=None)
+    return not years or bool(years & (_years_of(issue.release_date) | _years_of(first) | {series.year}))
+
+
+def _years_of(date: str | None) -> set[int]:
+    """The years an issue can carry. The date on a cover runs months ahead of the sale, so around
+    New Year there are two. Otherwise one: Amazing Spider-Man began anew in 2014 and in 2015."""
+    if not (date or "")[:4].isdigit():
+        return set()
+    year, month = int(date[:4]), int(date[5:7]) if date[5:7].isdigit() else 0
+    return {year} | ({year + 1} if month >= 10 or not month else set()) | ({year - 1} if month <= 3 else set())
 
 
 def is_annual(title: str) -> bool:

@@ -127,4 +127,7 @@ class ComicVine(Provider):
             offset += 100
             if offset >= body.get("number_of_total_results", 0):
                 break
-        return SeriesData(**self._result(volume), issues=issues)
+        # Those with the most issues first. A run of decades credits thousands; a source names a few.
+        people = sorted(volume.get("people") or volume.get("person_credits") or [], key=lambda p: -int(p.get("count") or 0))
+        makers = [p["name"] for p in people[:100] if p.get("name")]
+        return SeriesData(**self._result(volume), issues=issues, authors=", ".join(makers) or None)

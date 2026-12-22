@@ -206,6 +206,8 @@ def read(series: Series, title: str) -> "release_names.ReleaseInfo | None":
             return None  # older than the series
         if series.kind == "comic" and min(years) < series.year - 1:
             return None  # "Batman (1940-2011)": an earlier run, or several
+        if series.kind == "comic" and min(years) > series.year + 1 and (info.whole_series or info.has_chapter(1)):
+            return None  # "Batman 001-085 (2016-2020)" starts later than this run did
     return info
 
 

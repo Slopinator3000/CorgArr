@@ -1,5 +1,6 @@
 """Suwayomi-Server source. Talks to the headless server over its GraphQL API."""
 import logging
+import re
 import time
 from pathlib import Path
 
@@ -21,8 +22,6 @@ class SuwayomiError(RuntimeError):
 
 def readable(message: str) -> str:
     """A Suwayomi error without its Java stack trace, and in plain words where the cause is known."""
-    import re
-
     text = re.split(r"\s+at\s+[\w.$]+\(", message, maxsplit=1)[0]
     text = re.sub(r"^Exception while fetching data \([^)]*\)\s*:\s*", "", text)
     text = re.sub(r"\s*\b[\w.]+(Exception|Error):.*$", "", text).strip() or message[:200]
@@ -95,10 +94,22 @@ class Suwayomi:
         return self.gql("{ sources { nodes { id name lang displayName } } }")["sources"]["nodes"]
 
     # Manga and chapters -----------------------------------------------------
-    def search(self, source_id: str, query: str) -> list[dict]:
-        q = ("mutation ($s: LongString!, $q: String) { fetchSourceManga(input: {source: $s, type: SEARCH, query: $q, page: 1})"
-             " { mangas { id title thumbnailUrl } } }")
-        return self.gql(q, {"s": str(source_id), "q": query})["fetchSourceManga"]["mangas"]
+    def search(self, source_id: str, query: str, pages: int = 1) -> list[dict]:
+        """Titles a source finds. pages: how many pages of results to read at most."""
+        q = ("mutation ($s: LongString!, $q: String, $p: Int!) { fetchSourceManga(input: {source: $s, type: SEARCH, query: $q, page: $p})"
+             " { hasNextPage mangas { id title thumbnailUrl } } }")
+        out: list[dict] = []
+        for page in range(1, pages + 1):
+            answer = self.gql(q, {"s": str(source_id), "q": query, "p": page})["fetchSourceManga"]
+            out += answer["mangas"]
+            if not answer.get("hasNextPage"):
+                break
+        return out
+
+    def details(self, manga_id: int) -> dict:
+        """Who made a title, read from the source."""
+        q = "mutation ($id: Int!) { fetchManga(input: {id: $id}) { manga { id title author artist } } }"
+        return self.gql(q, {"id": manga_id})["fetchManga"]["manga"]
 
     def fetch_chapters(self, manga_id: int) -> list[dict]:
         """Ask the source for the current chapter list."""
@@ -151,6 +162,35 @@ def from_settings(settings: dict[str, str]) -> Suwayomi | None:
     return Suwayomi(settings["suwayomi_url"]) if settings.get("suwayomi_url") else None
 
 
+def sources_for(sw: Suwayomi, settings: dict[str, str], kind: str | None = None) -> list[dict]:
+    """Installed sources with what each is used for; kind keeps those for comics or for manga."""
+    import json
+
+    try:
+        kinds = json.loads(settings.get("suwayomi_source_kinds") or "{}")
+    except ValueError:
+        kinds = {}
+    kinds = kinds if isinstance(kinds, dict) else {}
+    # Id 0 is Suwayomi's local folder.
+    out = [s | {"kind": kinds.get(str(s["id"]), "both")} for s in sw.sources() if str(s["id"]) != "0"]
+    return [s for s in out if not kind or s["kind"] in (kind, "both")]
+
+
+_EXTRA = re.compile(r"^[\W_]*(?:issue[\W_]+)?(?:annual|special|tpb|trade|omnibus|hardcover|hc|deluxe|compendium|collection|"
+                    r"one[\s-]?shot|preview|sampler|sketchbook|director'?s cut|fcbd|free comic book day|full)\b", re.I)
+
+
+def issue_number(series: Series | None, chapter: dict, kind: str | None = None, title: str | None = None) -> float | None:
+    """Which issue a chapter of a source is. "Annual 1" and "TPB 1" of a comic are not its issue 1."""
+    kind, title = kind or series.kind, title or series.title
+    if kind == "comic":
+        rest = re.sub(r"^\W*" + re.escape(title) + r"\s*(?:\(\d{4}[^)]*\))?", "", chapter["name"] or "", flags=re.I)
+        extra = _EXTRA.search(rest)
+        if extra and not re.search(r"\b" + re.escape(extra.group(0).strip(" #-_:").split()[-1]) + r"\b", title, re.I):
+            return None
+    return float(chapter["chapterNumber"])
+
+
 CHAPTERS_FOR = 3 * 3600  # how long the schedule uses a chapter list before asking the source again
 _chapters: dict[int, tuple[float, list[dict]]] = {}
 
@@ -172,7 +212,7 @@ def candidates(db: Session, sw: Suwayomi, series: Series, chapters: list[dict] |
     # A chapter that failed waits for an admin; asking again and again helps nobody.
     out, seen = [], {g.issue_id for g in db.query(Grab).filter_by(source="suwayomi", status="failed", series_id=series.id)}
     for ch in sorted(sw.fetch_chapters(series.suwayomi_manga_id) if chapters is None else chapters, key=lambda c: c["sourceOrder"]):
-        issue = by_sort.get(float(ch["chapterNumber"]))
+        issue = by_sort.get(issue_number(series, ch))
         if blocklist.chapter_key(ch["id"]) in blocked:
             continue
         if issue and issue.id not in seen:  # first scanlation wins when a chapter has several

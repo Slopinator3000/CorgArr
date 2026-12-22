@@ -31,6 +31,11 @@ def notices(db: Session) -> list[dict]:
     if not any(p.kind == "comic" for p in metadata.providers(settings).values()):
         add("warning", "Comics cannot be searched or added yet: no comic source is set up. Manga works.",
             "/settings#metadata", "Add a ComicVine key")
+    unsure = [s for s in db.query(Series).filter_by(link_state="unsure", monitored=True).order_by(Series.title) if not s.suwayomi_manga_id]
+    if unsure:
+        rest = f" and {len(unsure) - 1} more" if len(unsure) > 1 else ""
+        add("warning", f"“{unsure[0].title}”{rest} may be on your Suwayomi sources, but CorgArr is not sure enough to link by itself.",
+            f"/series/{unsure[0].id}", "Choose the source")
     failed = db.query(Grab).filter_by(status="failed").count()
     if failed:
         add("warning", f"{failed} download{'s' if failed > 1 else ''} failed and wait{'' if failed > 1 else 's'} for you.",

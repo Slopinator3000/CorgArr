@@ -15,6 +15,7 @@ const FIELDS: { key: string; label: string; hint?: string; secret?: boolean; tog
   { group: "Metadata", key: "metron_username", label: "Metron username" },
   { group: "Metadata", key: "metron_password", label: "Metron password", secret: true },
   { group: "Suwayomi", key: "suwayomi_url", label: "Server address", hint: "The built-in server is at http://127.0.0.1:4567." },
+  { group: "Suwayomi", key: "suwayomi_auto_link", label: "Find new series on the installed sources by itself, when torrents do not have what is missing", toggle: true },
   { group: "FlareSolverr", key: "flaresolverr_enabled", label: "Use FlareSolverr, so Suwayomi can reach sources behind Cloudflare's bot check", toggle: true },
   { group: "FlareSolverr", key: "flaresolverr_url", label: "FlareSolverr address", hint: "For example http://flaresolverr:8191. Run your own FlareSolverr; CorgArr does not include one." },
   { group: "FlareSolverr", key: "flaresolverr_timeout", label: "Timeout (seconds)" },
