@@ -35,7 +35,7 @@ def library_path(series: Series, issue: Issue | None, edition: Edition | None, e
     root = env.library_dir / ("manga" if series.kind == "manga" else "comics") / folder
     if edition:
         number = f" v{_pad(edition.number, 2)}" if edition.number else f" - {_safe(edition.title)}"
-        tag = "" if edition.format == "volume" else f" ({FORMAT_LABEL.get(edition.format, edition.format)})"
+        tag = f" ({edition.version})" if edition.version else "" if edition.format == "volume" else f" ({FORMAT_LABEL.get(edition.format, edition.format)})"
         name = f"{title}{number}{tag}"
     elif series.kind == "manga":
         name = f"{title} c{_pad(issue.number, 3)}"
@@ -70,31 +70,77 @@ def _add_comicinfo(path: Path, xml: str) -> None:
         pass
 
 
-def _place(src: Path, dest: Path) -> bool:
-    """Hardlink src to dest, copying when that is not possible. Returns True for a hardlink."""
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    if dest.exists():
-        dest.unlink()
+MARKER = ".corgarr-library"  # sits in the library's root; an unmounted share does not have it
+
+
+class LibraryOffline(ValueError):
+    pass
+
+
+def require_library(db: Session) -> None:
+    """Raise LibraryOffline unless the library folder is the real one.
+
+    When a network share drops, its mount point is left behind as an ordinary empty folder.
+    Writing there hides files once the share returns, and every file seems to be gone. The
+    marker file tells the two apart. A library from before the marker gets one as soon as
+    any file on record is seen in place.
+    """
+    root = env.library_dir
     try:
-        os.link(src, dest)
-        return True
-    except OSError:
-        shutil.copy2(src, dest)
-        return False
+        if (root / MARKER).is_file():
+            return
+        records = [r.path for r in db.query(LibraryFile.path).filter(LibraryFile.recycled.is_(False))]
+        if records and not any(Path(path).is_file() for path in records):
+            raise LibraryOffline(
+                f"The library folder has none of its {len(records)} files, so its share looks offline. Nothing was changed. "
+                f"If the files really are gone, put an empty file named {MARKER} in the library folder.")
+        root.mkdir(parents=True, exist_ok=True)
+        (root / MARKER).write_text("CorgArr uses this file to tell that the library share is mounted. Keep it.\n")
+    except OSError as exc:
+        raise LibraryOffline(f"The library folder cannot be used: {exc.strerror or exc}")
 
 
-def register(db: Session, settings: dict[str, str], series: Series, issue: Issue | None, edition: Edition | None,
-             path: Path, fmt: str, source: str, write_comicinfo: bool) -> LibraryFile:
-    """Record a file that is already at its library path, then apply upgrade rules."""
-    if write_comicinfo:
-        _add_comicinfo(path, comicinfo_xml(series, issue, edition))
-    row = db.query(LibraryFile).filter_by(path=str(path)).first() or LibraryFile(path=str(path))
+def staging_path(dest: Path) -> Path:
+    """Where a new file is put together, in the folder it will end up in."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    path = dest.with_name(f".{dest.name}.part")
+    path.unlink(missing_ok=True)
+    return path
+
+
+def _to_bin(path: Path) -> Path:
+    """Move a file to <library>/.recycle under a free name. Returns where it went."""
+    bin_dir = env.library_dir / ".recycle"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    target, n = bin_dir / path.name, 1
+    while target.exists():
+        target = bin_dir / f"{path.stem} ({n}){path.suffix}"
+        n += 1
+    shutil.move(str(path), target)
+    return target
+
+
+def install(db: Session, settings: dict[str, str], series: Series, issue: Issue | None, edition: Edition | None,
+            staged: Path, dest: Path, fmt: str, source: str, own_copy: bool, checked: bool) -> LibraryFile:
+    """Put a finished, staged file at its library path and record it.
+
+    A file already there goes to .recycle; it is never overwritten. own_copy: the file is not
+    shared with a seeding download, so ComicInfo.xml may be added. checked: its pages were
+    verified. Only a checked edition may take the place of single issues.
+    """
+    if own_copy and dest.suffix.lower() == ".cbz":
+        _add_comicinfo(staged, comicinfo_xml(series, issue, edition))
+    if dest.exists():
+        kept = _to_bin(dest)
+        log(db, "upgrade", f"Replaced {dest.name}; the earlier file is in .recycle as {kept.name}")
+    os.replace(staged, dest)
+    row = db.query(LibraryFile).filter_by(path=str(dest)).first() or LibraryFile(path=str(dest))
     row.issue_id, row.edition_id = (issue.id if issue else None), (edition.id if edition else None)
-    row.format, row.source, row.size, row.recycled = fmt, source, path.stat().st_size, False
+    row.format, row.source, row.size, row.recycled = fmt, source, dest.stat().st_size, False
     db.add(row)
     db.flush()
-    log(db, "import", f"Imported {path.name}")
-    if edition and flag(settings, "recycle_superseded"):
+    log(db, "import", f"Imported {dest.name}")
+    if edition and checked and flag(settings, "recycle_superseded"):
         recycle(db, engine.superseded_files(db, edition, engine.profile_for(db, series)))
     engine.refresh_requests(db, series)
     return row
@@ -104,53 +150,51 @@ def import_file(db: Session, settings: dict[str, str], src: Path, series: Series
                 edition: Edition | None, fmt: str, source: str) -> LibraryFile:
     """Bring a finished download into the library.
 
-    Torrent files are hardlinked so they keep seeding. A hardlinked file shares its data
-    with the seeding copy, so ComicInfo.xml is only written into real copies.
+    The new file is staged and checked before anything in the library is touched. A damaged
+    one raises ConvertError and changes nothing. Torrent files are hardlinked so they keep
+    seeding; a hardlink shares its data with the seeding copy, so it is never modified.
     """
+    require_library(db)
     if not src.is_file():
         raise FileNotFoundError(f"{src} not found. Check the qBittorrent path mapping in Settings.")
-    zipped = convert.is_archive(src) and convert.is_zip(src)
-    if flag(settings, "convert_to_cbz") and convert.is_archive(src) and not zipped:
-        # Build a CBZ in the library; the download stays as it is and keeps seeding.
-        dest = library_path(series, issue, edition, ".cbz")
-        if dest.exists():
-            dest.unlink()
-        try:
-            convert.to_cbz(src, dest)
-            return register(db, settings, series, issue, edition, dest, fmt, source, write_comicinfo=True)
-        except convert.ConvertError as exc:
-            log(db, "error", f"Kept {src.name} in its own format: {exc}")
+    archive = convert.is_archive(src)
+    zipped = archive and convert.is_zip(src)
+    converting = archive and not zipped and flag(settings, "convert_to_cbz")
     # A ZIP under any name is already CBZ content.
-    dest = library_path(series, issue, edition, ".cbz" if zipped else src.suffix)
-    linked = _place(src, dest)
-    return register(db, settings, series, issue, edition, dest, fmt, source, write_comicinfo=not linked)
+    dest = library_path(series, issue, edition, ".cbz" if zipped or converting else src.suffix)
+    staged = staging_path(dest)
+    try:
+        if converting:
+            convert.to_cbz(src, staged)  # reads every page
+            own_copy = True
+        else:
+            if zipped:
+                convert.check_zip(src)
+            try:
+                os.link(src, staged)
+                own_copy = False
+            except OSError:
+                shutil.copy2(src, staged)
+                own_copy = True
+        return install(db, settings, series, issue, edition, staged, dest, fmt, source, own_copy,
+                       checked=zipped or converting)
+    finally:
+        staged.unlink(missing_ok=True)
 
 
 def recycle(db: Session, files: list[LibraryFile]) -> None:
     """Move superseded files to <library>/.recycle. Nothing is deleted."""
-    bin_dir = env.library_dir / ".recycle"
     for f in files:
         src = Path(f.path)
-        if src.exists():
-            bin_dir.mkdir(parents=True, exist_ok=True)
-            target = bin_dir / src.name
-            n = 1
-            while target.exists():
-                target = bin_dir / f"{src.stem} ({n}){src.suffix}"
-                n += 1
-            shutil.move(str(src), target)
-            f.path = str(target)
+        if not src.exists():
+            continue  # not where it should be: the library scan sorts that out, not this
+        f.path = str(_to_bin(src))
         f.recycled = True
         log(db, "upgrade", f"Recycled {src.name}: a better format now covers it")
 
 
 def forget_missing(db: Session) -> int:
     """Drop records of library files that are no longer on disk (moved or deleted by hand)."""
-    try:
-        if not any(env.library_dir.iterdir()):
-            return 0  # an empty library folder means the share is not mounted, not that all is gone
-    except OSError:
-        return 0
     records = db.query(LibraryFile).filter(LibraryFile.recycled.is_(False)).all()
     gone = []
     for record in records:
@@ -172,12 +216,24 @@ def forget_missing(db: Session) -> int:
 
 def scan_library(db: Session, settings: dict[str, str]) -> int:
     """Pick up files already in the library folder that the database does not know."""
+    require_library(db)
+    forget_missing(db)
+    added = adopt(db, env.library_dir)
+    for series in db.query(Series):
+        engine.refresh_requests(db, series)
+    if added:
+        log(db, "scan", f"Library scan found {added} file(s)")
+    db.commit()
+    return added
+
+
+def adopt(db: Session, folder: Path, only: Series | None = None) -> int:
+    """Record comic files in a folder that match the library and are not on record yet."""
     from ..parsing import filename, matcher
 
-    removed = forget_missing(db)
     known = {f.path for f in db.query(LibraryFile.path)}
     added = 0
-    for path in env.library_dir.rglob("*"):
+    for path in folder.rglob("*"):
         if ".recycle" in path.parts or not path.is_file() or str(path) in known:
             continue
         try:
@@ -190,15 +246,12 @@ def scan_library(db: Session, settings: dict[str, str]) -> int:
         issue, edition = matcher.match(db, parsed)
         if not (issue or edition):
             continue
+        if only and (issue or edition).series_id != only.id:
+            continue
         fmt = edition.format if edition else "issue"
         db.add(LibraryFile(path=str(path), issue_id=issue.id if issue else None,
                            edition_id=edition.id if edition else None, format=fmt,
                            source="scan", size=path.stat().st_size))
         added += 1
     db.flush()
-    for series in db.query(Series):
-        engine.refresh_requests(db, series)
-    if added:
-        log(db, "scan", f"Library scan found {added} file(s)")
-    db.commit()
     return added

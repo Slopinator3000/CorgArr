@@ -343,3 +343,15 @@ def test_nyaa_is_recognised_however_it_is_pasted(client):
         assert (made["kind"], made["url"], made["categories"]) == ("nyaa", "https://nyaa.si", category)
     jackett = "http://192.168.1.71:9117/api/v2.0/indexers/nyaasi/results/torznab/"
     assert client.post("/api/indexers", json={"name": "j", "kind": "torznab", "url": jackett}).json()["kind"] == "torznab"
+
+
+def test_all_volume_contents_in_one_go(client):
+    _admin(client)
+    sid = client.post("/api/series", json={"provider": "fake", "provider_id": "7", "monitor": False}).json()["id"]
+    client.post(f"/api/series/{sid}/editions", json={"format": "omnibus", "title": "Vol. 1 (2-in-1)", "number": "1", "version": "2-in-1"})
+    got = client.post(f"/api/series/{sid}/editions/contents", json={"last_chapters": [2, 4, 6]}).json()
+    number = {i["id"]: i["number"] for i in got["issues"]}
+    assert {e["title"]: sorted(number[i] for i in e["issue_ids"]) for e in got["editions"]} == {
+        "Saga Vol. 1": ["1", "2", "3"], "Vol. 1": ["1", "2"], "Vol. 2": ["3", "4"], "Vol. 3": ["5", "6"],
+        "Vol. 1 (2-in-1)": ["1", "2", "3", "4"]}
+    assert client.post(f"/api/series/{sid}/editions/contents", json={"last_chapters": [4, 2]}).status_code == 422

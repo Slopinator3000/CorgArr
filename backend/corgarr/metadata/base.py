@@ -110,7 +110,7 @@ def apply(db: Session, series: Series, data: SeriesData, monitor_new: bool) -> N
             by_number[item.number] = issue
         issue.title, issue.release_date = item.title or issue.title, item.release_date or issue.release_date
     db.flush()
-    existing = {(e.format, e.number): e for e in series.editions}
+    existing = {(e.format, e.number): e for e in series.editions if not e.version}
     for item in data.editions:
         edition = existing.get((item.format, item.number))
         if not edition:
@@ -118,12 +118,15 @@ def apply(db: Session, series: Series, data: SeriesData, monitor_new: bool) -> N
             series.editions.append(edition)
             db.flush()
         have = set(edition.issue_ids)
-        for number in item.issue_numbers:
+        for number in [] if have else item.issue_numbers:  # contents already known or set by hand stay
             issue = by_number.get(number)
             if issue and issue.id not in have:
                 edition.issue_links.append(EditionIssue(issue_id=issue.id))
                 have.add(issue.id)
     db.flush()
+    from .combined import fill
+
+    fill(db, series)
 
 
 def set_edition_range(db: Session, edition: Edition, series: Series, first: float, last: float) -> None:

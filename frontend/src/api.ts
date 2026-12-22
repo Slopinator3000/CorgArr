@@ -30,7 +30,7 @@ export type Issue = {
   id: number; number: string; title: string | null; release_date: string | null;
   monitored: boolean; have: string | null; downloading: boolean;
 };
-export type Edition = { id: number; format: string; title: string; number: string | null; issue_ids: number[]; have: boolean };
+export type Edition = { id: number; format: string; title: string; number: string | null; issue_ids: number[]; have: boolean; version: string | null; in_pack: boolean };
 export type SeriesDetail = SeriesSummary & { description: string | null; profile: Profile; issues: Issue[]; editions: Edition[] };
 export type SearchResult = {
   provider: string; provider_id: string; kind: string; title: string; year: number | null;

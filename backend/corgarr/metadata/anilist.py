@@ -4,6 +4,7 @@ import re
 import httpx
 
 from .base import USER_AGENT, EditionData, IssueData, Provider, SeriesData, SeriesResult
+from .mangadex import volume_ranges
 from .mangaupdates import latest_chapter
 
 URL = "https://graphql.anilist.co"
@@ -55,7 +56,11 @@ class AniList(Provider):
                 if title and (chapters := latest_chapter(title)):
                     break
         issues = [IssueData(str(n)) for n in range(1, (chapters or 0) + 1)]
-        # Neither source says which chapters a volume holds; that mapping is set in the UI.
-        editions = [EditionData("volume", f"Vol. {n}", str(n)) for n in range(1, (m.get("volumes") or 0) + 1)]
+        # MangaDex says which chapters a volume holds, where it knows; the rest is set in the UI.
+        ranges = volume_ranges(m["title"].get("romaji") or base["title"], provider_id)
+        count = max(m.get("volumes") or 0, max(ranges, default=0))
+        editions = [EditionData("volume", f"Vol. {n}", str(n),
+                                [str(c) for c in range(ranges[n][0], ranges[n][1] + 1)] if n in ranges else [])
+                    for n in range(1, count + 1)]
         base["issue_count"] = len(issues)
         return SeriesData(**base, issues=issues, editions=editions)

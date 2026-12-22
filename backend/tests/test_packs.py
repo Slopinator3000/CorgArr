@@ -147,5 +147,88 @@ def test_rematch_after_series_is_added(db, tmp_path):
     series.issues = [Issue(number=str(n), sort=sort_key(str(n))) for n in range(1, 13)]
     db.add(series)
     db.commit()
-    assert torrent_packs.rematch(db) == 12
+    assert torrent_packs.rematch(db) == 13  # 12 singles, and the TPB as a new collected edition
+    assert [(e.format, e.number) for e in series.editions] == [("tpb", "1")]
     assert db.query(TorrentFile).filter(TorrentFile.issue_id.isnot(None)).count() == 12
+
+
+def _manga(db, volumes=6):
+    from corgarr.models import Edition, Series, sort_key
+
+    series = Series(kind="manga", title="Vinland Saga", year=2005, provider="anilist", provider_id="30642")
+    series.issues = [Issue(number=str(n), sort=sort_key(str(n))) for n in range(1, 31)]
+    series.editions = [Edition(format="volume", title=f"Vol. {n}", number=str(n)) for n in range(1, volumes + 1)]
+    db.add(series)
+    db.commit()
+    return series
+
+
+def test_two_in_one_books_become_their_own_editions_with_the_right_chapters(db, tmp_path):
+    from corgarr.metadata import base, combined
+
+    series = _manga(db)
+    names = [f"Vinland Saga/Vinland Saga v{n:02d} (2014) (2-in-1 Edition) (Digital) (lfp-DCP).cbz" for n in (1, 2, 3)]
+    qb = FakeQBit(tmp_path / "dl", names)
+    torrent = torrent_packs.add_pack(db, qb, "corgarr", torrent=TORRENT)
+    # As an earlier version left it: book 2 matched to single volume 2.
+    torrent_packs.index_pending(db, qb)
+    second = next(f for f in torrent.files if " v02 " in f.path)
+    second.edition_id = next(e.id for e in series.editions if e.number == "2" and not e.version)
+    db.commit()
+    torrent_packs.rematch(db)
+    db.expire_all()
+    books = sorted((e for e in series.editions if e.version), key=lambda e: e.number)
+    assert [(e.title, e.format) for e in books] == [(f"Vol. {n} (2-in-1)", "omnibus") for n in (1, 2, 3)]
+    assert second.edition_id == books[1].id and books[1].issue_ids == []
+
+    # Five chapters a volume: book 2 is volumes 3 and 4, so chapters 11 to 20.
+    for e in [e for e in series.editions if not e.version]:
+        base.set_edition_range(db, e, series, int(e.number) * 5 - 4, int(e.number) * 5)
+    db.flush()
+    assert combined.fill(db, series) == 3
+    numbers = {i.id: int(i.number) for i in series.issues}
+    assert sorted(numbers[i] for i in books[1].issue_ids) == list(range(11, 21))
+    assert pipeline.library_path(series, None, books[1], ".cbz").name == "Vinland Saga v02 (2-in-1).cbz"
+
+
+def test_release_volume_numbers_are_read_in_the_right_version(db):
+    from corgarr.metadata import base
+    from corgarr.parsing import release
+    from corgarr.sources import indexers
+
+    series = _manga(db)
+    for e in series.editions:
+        base.set_edition_range(db, e, series, int(e.number) * 5 - 4, int(e.number) * 5)
+    db.flush()
+    assert len(indexers.issues_in(series, release.read("Vinland Saga", "Vinland Saga v01-02 (Digital)"))) == 10
+    assert indexers.issues_in(series, release.read("Vinland Saga", "Vinland Saga v01-02 (Omnibus Edition) (Digital)")) == set()
+
+
+def test_mangadex_ranges_are_only_used_where_they_agree():
+    from corgarr.metadata.mangadex import consistent
+
+    chapters = lambda a, b: list(range(a, b + 1))
+    # A stray 232 in volume 1, and a lone chapter tagged volume 24.
+    assert consistent({1: chapters(1, 7) + [232], 2: chapters(8, 16), 3: chapters(17, 25), 24: [230]}) == {1: (1, 7), 2: (8, 16), 3: (17, 25)}
+    # Two numberings mixed: volumes that overlap are dropped.
+    assert consistent({9: chapters(37, 63), 10: chapters(48, 74), 11: chapters(75, 85), 12: chapters(86, 95)}) == {11: (75, 85), 12: (86, 95)}
+    assert consistent({29: [219, 220]}) == {}
+
+
+def test_an_older_database_gains_new_columns(tmp_path):
+    import sqlite3
+
+    from corgarr import db as dbmod
+    from corgarr.models import Edition
+
+    path = tmp_path / "old.db"
+    old = sqlite3.connect(path)
+    old.execute("CREATE TABLE editions (id INTEGER PRIMARY KEY, series_id INTEGER, format VARCHAR(16), title VARCHAR(256), number VARCHAR(32), provider_id VARCHAR(64))")
+    old.execute("INSERT INTO editions VALUES (1, 1, 'volume', 'Vol. 1', '1', NULL)")
+    old.commit()
+    old.close()
+    for _ in range(2):  # and starting again changes nothing
+        engine = dbmod.init_engine(f"sqlite:///{path.as_posix()}")
+        with dbmod.SessionLocal() as s:
+            assert (s.get(Edition, 1).title, s.get(Edition, 1).version) == ("Vol. 1", None)
+        engine.dispose()

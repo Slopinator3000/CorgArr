@@ -186,10 +186,10 @@ def test_comicvine_backs_off_after_a_refusal_and_remembers_searches(monkeypatch)
 # Titles as they appeared in nyaa's feed.
 RELEASES = [
     ("Vinland Saga", "Vinland Saga (2013-2025) (Digital) (lfp-DCP, Rillant)", "whole series"),
-    ("Vinland Saga", "Vinland Saga v01-13 (2013-2022) (Omnibus Edition) (Digital) (danke-Empire)", "vol. 1-13"),
+    ("Vinland Saga", "Vinland Saga v01-13 (2013-2022) (Omnibus Edition) (Digital) (danke-Empire)", "omnibus vol. 1-13"),
     ("Vinland Saga", "[0v3r] Vinland Saga v25-26 (= Vinland Saga Omnibus 13)", "vol. 25-26"),
-    ("Vinland Saga", "Vinland Saga Omnibus Vol. 01-10 (digital) (danke-empire)", "vol. 1-10"),
-    ("Vinland Saga", "Vinland Saga Omnibus (v01-v04) (Kodansha) (Digital) (-lust)", "vol. 1-4"),
+    ("Vinland Saga", "Vinland Saga Omnibus Vol. 01-10 (digital) (danke-empire)", "omnibus vol. 1-10"),
+    ("Vinland Saga", "Vinland Saga Omnibus (v01-v04) (Kodansha) (Digital) (-lust)", "omnibus vol. 1-4"),
     ("Vinland Saga", "Vinland Saga - Chapter 128 [MangaStream]", "#128"),
     ("Vinland Saga", "Vinland Saga v29 (2025) (Scanlation) (Project Vinland) (V2)", "vol. 29"),
     ("Chainsaw Man", "Chainsaw Man v01-20 + 187-230 (2020-2025) (Digital) (1r0n)", "vol. 1-20 + #187-230"),

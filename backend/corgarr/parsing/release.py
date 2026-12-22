@@ -8,7 +8,7 @@ File names describe one book; release titles describe a set, for example:
 import re
 from dataclasses import dataclass, field
 
-from .filename import normalize
+from .filename import combined_version, normalize
 
 Range = tuple[float, float]
 
@@ -30,6 +30,8 @@ _USEFUL_GROUP = re.compile(r"(?!\s*v\d\s*$)\s*(?:v|vols?|volumes?|c|ch|chapters?
 class ReleaseInfo:
     volumes: list[Range] = field(default_factory=list)
     chapters: list[Range] = field(default_factory=list)
+    omnibus: bool = False  # its volume numbers count omnibus books, not single volumes
+    version: str | None = None
 
     @property
     def whole_series(self) -> bool:
@@ -48,7 +50,8 @@ class ReleaseInfo:
 
         parts = []
         if self.volumes:
-            parts.append(f"vol. {show(self.volumes)}")
+            kind = f"{self.version} " if self.version else "omnibus " if self.omnibus else ""
+            parts.append(f"{kind}vol. {show(self.volumes)}")
         if self.chapters:
             parts.append(f"#{show(self.chapters)}")
         return " + ".join(parts) or "whole series"
@@ -105,7 +108,10 @@ def read(series_title: str, release_title: str) -> ReleaseInfo | None:
     volumes = _ranges(_VOLUMES, rest)
     rest = _VOLUMES.sub(" ", rest)
     rest = re.sub(r"\b(?:c|ch|chap|chapters?|issues?)\.?\s*(?=\d)|#", " ", rest, flags=re.I)
-    return ReleaseInfo(volumes, _ranges(_CHAPTERS, rest))
+    version = combined_version(release_title)
+    # "(= Vinland Saga Omnibus 13)" names the omnibus a single volume equals; it is not one.
+    omnibus = bool(version or re.search(r"\bomnibus\b", re.sub(r"\(\s*=[^)]*\)", " ", release_title), re.I))
+    return ReleaseInfo(volumes, _ranges(_CHAPTERS, rest), omnibus, version)
 
 
 def search_text(title: str) -> str:

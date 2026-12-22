@@ -193,6 +193,18 @@ def title_matches(series_title: str, release_title: str) -> bool:
     return release_names.read(series_title, release_title) is not None
 
 
+def read(series: Series, title: str) -> "release_names.ReleaseInfo | None":
+    """What a release holds of this very series: the right name and, for comics, the right run."""
+    info = release_names.read(series.title, title)
+    years = [int(y) for y in re.findall(r"(?<!\d)(?:19[3-9]\d|20\d\d)(?!\d)", " ".join(re.findall(r"[(\[]([^)\]]*)", title)))]
+    if info and years and series.year:
+        if max(years) < series.year - 1:
+            return None  # older than the series
+        if series.kind == "comic" and min(years) < series.year - 1:
+            return None  # "Batman (1940-2011)": an earlier run, or several
+    return info
+
+
 def queries(series: Series, issue_number: str | None = None) -> list[str]:
     """What to ask the indexers. Packs are titled by range, so one issue is also looked for by series."""
     title = release_names.search_text(series.title)
@@ -205,6 +217,8 @@ def issues_in(series: Series, info: "release_names.ReleaseInfo") -> set[int]:
         return {i.id for i in series.issues}
     out = {i.id for i in series.issues if info.has_chapter(i.sort)}
     for edition in series.editions:
+        if (edition.format == "omnibus") != info.omnibus or (info.version and info.version != edition.version):
+            continue
         if info.has_volume(sort_key(edition.number)):
             out.update(edition.issue_ids)
     return out
@@ -234,7 +248,7 @@ def auto_search(db: Session, qb: QBit, category: str, series: Series, force: boo
     left = {i.id for i in series.issues} if missing is None else set(missing)
     options = []
     for release in releases:
-        info = release_names.read(series.title, release.title)
+        info = read(series, release.title)
         if info and release.seeders != 0 and not db.get(IndexerSeen, release.guid[:512]):
             options.append((release, issues_in(series, info)))
     loaded = 0

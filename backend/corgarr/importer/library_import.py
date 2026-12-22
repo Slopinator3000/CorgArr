@@ -84,7 +84,7 @@ def _walk(db: Session) -> tuple[list[Path], list[dict], Counter]:
             suffix = path.suffix.lower()
             if suffix in filename.EXTENSIONS:
                 files.append(path)
-            else:
+            elif name != pipeline.MARKER:
                 others[display(suffix) or "(no extension)"] += 1
     return files, unreadable, others
 
@@ -157,7 +157,7 @@ def _edition_for(db: Session, series: Series, parsed: filename.Parsed, stem: str
                 return edition
         same_number = []
     else:
-        same_number = [e for e in series.editions if e.number == parsed.number]
+        same_number = [e for e in series.editions if e.number == parsed.number and e.version == parsed.version]
     for edition in same_number:
         if edition.format == parsed.format:
             return edition
@@ -165,11 +165,14 @@ def _edition_for(db: Session, series: Series, parsed: filename.Parsed, stem: str
         return same_number[0]
     if not create:
         return None
-    label = pipeline.FORMAT_LABEL.get(parsed.format, parsed.format)
+    label = parsed.version or pipeline.FORMAT_LABEL.get(parsed.format, parsed.format)
     title = f"{series.title} {label} {parsed.number}" if parsed.number else parsed.series
-    edition = Edition(format=parsed.format, title=title, number=parsed.number)
+    edition = Edition(format=parsed.format, title=title, number=parsed.number, version=parsed.version)
     series.editions.append(edition)
     db.flush()
+    from ..metadata.combined import fill
+
+    fill(db, series)
     return edition
 
 
@@ -179,6 +182,7 @@ def run(db: Session, series: Series, folder: str, key: str, dry_run: bool, to_cb
 
     With dry_run nothing on disk or in the file table changes; the result is the plan.
     """
+    pipeline.require_library(db)
     moved, skipped = [], []
     by_number = {i.number: i for i in series.issues}
     by_sort = {i.sort: i for i in series.issues if i.sort is not None}
@@ -214,7 +218,8 @@ def run(db: Session, series: Series, folder: str, key: str, dry_run: bool, to_cb
         if edition or issue:
             dest = pipeline.library_path(series, issue, edition, suffix)
         else:  # dry run for an edition that the import would create
-            dest = pipeline.library_path(series, None, Edition(format=parsed.format, title=parsed.series, number=parsed.number), suffix)
+            dest = pipeline.library_path(series, None, Edition(format=parsed.format, title=parsed.series, number=parsed.number,
+                                                              version=parsed.version), suffix)
         if dest != src and (dest.exists() or dest in claimed) and parsed.extra:
             # A variant of an issue that already has a file: keep it beside the main one.
             dest = dest.with_name(f"{dest.stem} ({pipeline._safe(parsed.extra)}){dest.suffix}")
@@ -324,6 +329,7 @@ def import_collection(db: Session, folder: str, name: str, dry_run: bool, to_cbz
     matches overrides the automatic series match per file: {file_id: series id, or None
     to keep the file in the collection}.
     """
+    pipeline.require_library(db)
     from ..models import Collection, CollectionEntry
 
     name = name.strip()
@@ -369,7 +375,7 @@ def import_collection(db: Session, folder: str, name: str, dry_run: bool, to_cbz
                 step["linked"] = f"{series.title} #{issue.number}"
                 held = db.query(LibraryFile).filter_by(issue_id=issue.id, recycled=False).first()
             else:
-                shown = edition or Edition(format=parsed.format, title=parsed.series, number=parsed.number)
+                shown = edition or Edition(format=parsed.format, title=parsed.series, number=parsed.number, version=parsed.version)
                 step["linked"] = f"{series.title}: {shown.title}"
                 held = db.query(LibraryFile).filter_by(edition_id=edition.id, recycled=False).first() if edition else None
             dest = pipeline.library_path(series, issue, edition or (None if issue else shown), suffix)

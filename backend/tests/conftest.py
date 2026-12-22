@@ -38,6 +38,21 @@ def saga(db):
     return series
 
 
+def comic_file(pages=2) -> bytes:
+    """A real, tiny CBZ: imports read the file before they accept it."""
+    import io
+    import zipfile
+
+    from PIL import Image
+
+    page, out = io.BytesIO(), io.BytesIO()
+    Image.new("RGB", (8, 12), "navy").save(page, "JPEG")
+    with zipfile.ZipFile(out, "w") as z:
+        for n in range(pages):
+            z.writestr(f"p{n}.jpg", page.getvalue())
+    return out.getvalue()
+
+
 class FakeQBit:
     """Stands in for qBittorrent: remembers priorities and lets a test finish files."""
 
@@ -71,5 +86,5 @@ class FakeQBit:
             if r["priority"] > 0:
                 path = Path(self.save_path) / r["name"]
                 path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(b"x" * 10)
+                path.write_bytes(comic_file())
                 r["progress"] = 1.0

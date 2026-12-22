@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 
 from ..decision.engine import Candidate
 from ..models import Edition, Grab, Series, Torrent, TorrentFile, log
+from ..metadata import combined
 from ..parsing import filename, matcher
 from .qbittorrent import QBit, map_path
 
@@ -72,14 +73,18 @@ def add_pack(db: Session, qb: QBit, category: str, *, magnet: str | None = None,
     return row
 
 
-def _match_file(db: Session, tf: TorrentFile) -> None:
+def _match_file(db: Session, tf: TorrentFile, by_title: matcher.Index | None = None) -> None:
     parsed = filename.parse(tf.path)
     tf.issue_id = tf.edition_id = None
     if not parsed:
         return
     tf.parsed_series, tf.parsed_number = parsed.series, parsed.number
     tf.parsed_year, tf.parsed_format = parsed.year, parsed.format
-    issue, edition = matcher.match(db, parsed)
+    issue, edition = matcher.match(db, parsed, by_title)
+    if not issue and not edition:
+        edition = matcher.add_edition(db, parsed)
+        if edition:
+            combined.fill(db, edition.series)
     tf.issue_id = issue.id if issue else None
     tf.edition_id = edition.id if edition else None
 
@@ -95,10 +100,11 @@ def index_pending(db: Session, qb: QBit) -> int:
         info = qb.info(torrent.infohash) or {}
         torrent.name = info.get("name") or torrent.infohash
         torrent.save_path = info.get("save_path")
+        by_title = matcher.index(db)
         for f in files:
             tf = TorrentFile(torrent=torrent, index=f["index"], path=f["name"], size=f.get("size", 0))
             db.add(tf)
-            _match_file(db, tf)
+            _match_file(db, tf, by_title)
         torrent.state = "indexed"
         matched = sum(1 for f in torrent.files if f.issue_id or f.edition_id)
         log(db, "pack", f"Indexed pack '{torrent.name}': {len(files)} files, {matched} matched")
@@ -108,15 +114,17 @@ def index_pending(db: Session, qb: QBit) -> int:
 
 
 def rematch(db: Session) -> int:
-    """Re-run matching for unmatched files. Call after the library changes."""
+    """Match files that are not in use again. Call after the library changes.
+
+    Returns how many gained a match. Files matched before are checked too, so a match that
+    an earlier version got wrong is put right. Matches set by hand stay.
+    """
+    by_title = matcher.index(db)
     count = 0
-    query = db.query(TorrentFile).filter(
-        TorrentFile.status == "indexed", TorrentFile.manual.is_(False),
-        TorrentFile.issue_id.is_(None), TorrentFile.edition_id.is_(None),
-    )
-    for tf in query:
-        _match_file(db, tf)
-        count += bool(tf.issue_id or tf.edition_id)
+    for tf in db.query(TorrentFile).filter(TorrentFile.status == "indexed", TorrentFile.manual.is_(False)).all():
+        before = tf.issue_id or tf.edition_id
+        _match_file(db, tf, by_title)
+        count += bool(not before and (tf.issue_id or tf.edition_id))
     db.commit()
     return count
 

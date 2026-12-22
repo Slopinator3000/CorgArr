@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import tempfile
 import zipfile
+import zlib
 from pathlib import Path
 
 ARCHIVES = {".cbz", ".zip", ".cbr", ".rar", ".cb7", ".7z", ".cbt"}
@@ -198,5 +199,7 @@ def check_zip(path: Path) -> None:
                 raise ConvertError(f"Damaged archive: bad data at {bad}")
             if not any(Path(n).suffix.lower() in IMAGES for n in z.namelist()):
                 raise ConvertError("The archive holds no page images")
-    except (OSError, zipfile.BadZipFile) as exc:
+    except (OSError, RuntimeError, NotImplementedError, zipfile.BadZipFile, zlib.error) as exc:
+        if isinstance(exc, ConvertError):
+            raise
         raise ConvertError(f"Damaged archive: {exc}")

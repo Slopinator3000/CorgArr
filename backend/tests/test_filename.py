@@ -74,3 +74,11 @@ def test_variant_label_and_folder_title():
     p = parse("Teenage Mutant Ninja Turtles_ The Last Ronin (2020-)/#Director's Cut 1.cbz")
     assert (p.series, p.number, p.extra) == ("Teenage Mutant Ninja Turtles The Last Ronin Director's Cut", "1", "Director's Cut")
     assert parse("Batman 001 (2016).cbz").extra is None
+
+
+def test_combined_printings_are_a_version_of_their_own():
+    p = parse("Vinland Saga/Vinland Saga v04 (2014) (2-in-1 Edition) (Digital) (lfp-DCP).cbz")
+    assert (p.series, p.number, p.format, p.version, p.year) == ("Vinland Saga", "4", "omnibus", "2-in-1", 2014)
+    p = parse("Naruto (3-in-1 Edition) v02 (2011) (Digital).cbz")
+    assert (p.series, p.number, p.version) == ("Naruto", "2", "3-in-1")
+    assert parse("Vinland Saga v04 (2014) (Digital).cbz").version is None

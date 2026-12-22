@@ -59,7 +59,7 @@ Under **Settings**, add Jackett or Prowlarr indexers by their Torznab address an
 
 Each issue has a coverage: the best format on disk that contains it. For every monitored issue below the profile's cutoff, CorgArr collects the releases it knows about (indexed pack files, chapters on a linked Suwayomi source), takes the best format first, and skips anything that would not improve an issue. When a collected edition replaces single issues, the singles move to `<library>/.recycle`; nothing is deleted.
 
-A collected edition can only be used once CorgArr knows which issues it contains. Metadata sources rarely provide that, so set the range ("Vol. 1 holds chapters 1 to 8") on the series page.
+A collected edition can only be used once CorgArr knows which issues it contains. For manga, MangaDex provides that for some series. Otherwise set it on the series page, under Collected editions. Printings such as 2-in-1 get their contents from the single volumes.
 
 ## Notes
 
@@ -67,6 +67,9 @@ A collected edition can only be used once CorgArr knows which issues it contains
 - Torrent files are hardlinked into the library when downloads and library share a filesystem, and copied otherwise. Hardlinked files are never modified, so they keep seeding.
 - The app runs as `PUID:PGID` (default 1000:1000). The container fixes the ownership of `/config` at start; the `/library` folder must be writable by that user.
 - The library layout (`comics/<Series> (<Year>)/…`, `manga/<Series> (<Year>)/…`) is readable by Komga and Kavita.
+
+- CorgArr puts a small file named `.corgarr-library` in the library folder. It shows that the share is mounted; keep it.
+- [docs/WORKFLOW.md](docs/WORKFLOW.md) maps how a request becomes a file in the library.
 
 ## Development
 

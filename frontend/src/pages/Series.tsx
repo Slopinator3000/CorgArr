@@ -9,12 +9,12 @@ import SuwayomiTab from "./SuwayomiTab";
 
 function EditionForm({ series }: { series: SeriesDetail }) {
   const manga = series.kind === "manga";
-  const blank = { format: manga ? "volume" : "tpb", title: "", number: "", first: "", last: "" };
+  const blank = { format: manga ? "volume" : "tpb", title: "", number: "", version: "", first: "", last: "" };
   const [form, setForm] = useState(blank);
   const set = (key: keyof typeof blank) => (e: { target: { value: string } }) => setForm({ ...form, [key]: e.target.value });
   const create = useAction(
     () => post(`/series/${series.id}/editions`, {
-      format: form.format, title: form.title, number: form.number || null,
+      format: form.format, title: form.title, number: form.number || null, version: form.version || null,
       first_issue: form.first ? Number(form.first) : null, last_issue: form.last ? Number(form.last) : null,
     }).then(() => setForm(blank)),
     [["series", String(series.id)]],
@@ -27,11 +27,53 @@ function EditionForm({ series }: { series: SeriesDetail }) {
       </select>
       <input className="w-48" placeholder="Title" value={form.title} onChange={set("title")} />
       <input className="w-20" placeholder="Number" value={form.number} onChange={set("number")} />
+      <input className="w-36" placeholder="Version, e.g. 2-in-1" value={form.version} onChange={set("version")} />
       <input className="w-28" placeholder={`First ${unit}`} value={form.first} onChange={set("first")} inputMode="decimal" />
       <input className="w-28" placeholder={`Last ${unit}`} value={form.last} onChange={set("last")} inputMode="decimal" />
       <Button disabled={!form.title || create.isPending}>Add edition</Button>
       <ErrorNote error={create.error} />
     </form>
+  );
+}
+
+/** All volume contents in one go: the last chapter of each volume, in order. */
+function VolumeContents({ series }: { series: SeriesDetail }) {
+  const [text, setText] = useState("");
+  const [open, setOpen] = useState(false);
+  const ends = text.split(/[\s,;]+/).filter(Boolean).map(Number);
+  const bad = ends.some((n) => Number.isNaN(n)) || ends.some((n, i) => i > 0 && n <= ends[i - 1]);
+  const save = useAction(
+    () => post(`/series/${series.id}/editions/contents`, { last_chapters: ends }).then(() => { setOpen(false); setText(""); }),
+    [["series", String(series.id)]],
+  );
+  const unset = series.editions.filter((e) => e.issue_ids.length === 0).length;
+  if (!unset && !open) return null;
+  return (
+    <div className="mb-3 rounded border border-line bg-dark/60 p-3 text-sm">
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="min-w-0 flex-1 text-muted">
+          {unset} edition(s) have no contents. Refresh metadata fills them where MangaDex knows the volumes; otherwise set them all here.
+        </span>
+        <Button onClick={() => setOpen(!open)}>{open ? "Cancel" : "Set all volumes"}</Button>
+      </div>
+      {open && (
+        <form className="mt-2" onSubmit={(e) => { e.preventDefault(); save.mutate(); }}>
+          <label className="block text-muted">
+            Last chapter of volume 1, 2, 3 and so on, in order. For example “5, 16, 21” means vol. 1 is 1 to 5, vol. 2 is 6 to 16, vol. 3 is 17 to 21.
+            <textarea className="mt-1 block w-full" rows={2} value={text} onChange={(e) => setText(e.target.value)} />
+          </label>
+          <div className="mt-2 flex items-center gap-2">
+            <Button tone="primary" disabled={!ends.length || bad || save.isPending}>Set {ends.length || ""} volume(s)</Button>
+            {bad && <span className="text-error">Each number must be higher than the one before.</span>}
+          </div>
+          <p className="mt-2 text-xs text-muted">
+            2-in-1 books get their contents from these. If the series is monitored and its profile upgrades, volumes in loaded packs then
+            download and the chapters they replace move to .recycle.
+          </p>
+        </form>
+      )}
+      <ErrorNote error={save.error} />
+    </div>
   );
 }
 
@@ -52,7 +94,7 @@ function EditionRow({ edition, series, admin }: { edition: Edition; series: Seri
   return (
     <tr>
       <td>{edition.title}</td>
-      <td>{FORMAT_LABEL[edition.format]}</td>
+      <td>{FORMAT_LABEL[edition.format]}{edition.version && <> <Badge tone="muted">{edition.version}</Badge></>}</td>
       <td>
         {admin ? (
           <span className="flex items-center gap-1">
@@ -65,7 +107,9 @@ function EditionRow({ edition, series, admin }: { edition: Edition; series: Seri
         {inside.length === 0 && <span className="ml-1 text-xs text-warning">Contents not set: cannot be used as an upgrade</span>}
         <ErrorNote error={save.error ?? remove.error ?? request.error ?? toIssue.error} />
       </td>
-      <td>{edition.have ? <Badge tone="good">On disk</Badge> : <Badge tone="muted">Missing</Badge>}</td>
+      <td>{edition.have ? <Badge tone="good">On disk</Badge> : <Badge tone="muted">Missing</Badge>}
+        {!edition.have && edition.in_pack && <div className="mt-1 text-xs text-muted">In a loaded pack</div>}
+      </td>
       <td className="text-right">
         {!edition.have && inside.length > 0 && <Button onClick={() => request.mutate()}>Request</Button>}{" "}
         {admin && edition.have && isIssue && (
@@ -196,12 +240,13 @@ export default function Series() {
       </div>
 
       {tab === "editions" && (<div className="pt-3">
+      {admin && s.kind === "manga" && <VolumeContents series={s} />}
       {s.editions.length === 0
         ? <Empty>No collected editions yet.{admin && " Add one below so packs with trades or volumes can be matched."}</Empty>
         : (
           <table className="w-full">
             <thead><tr><th>Title</th><th>Format</th><th>Contains</th><th>Status</th><th /></tr></thead>
-            <tbody>{s.editions.map((e) => <EditionRow key={e.id} edition={e} series={s} admin={admin} />)}</tbody>
+            <tbody>{s.editions.map((e) => <EditionRow key={`${e.id}|${e.issue_ids.length}`} edition={e} series={s} admin={admin} />)}</tbody>
           </table>
         )}
       {admin && <EditionForm series={s} />}

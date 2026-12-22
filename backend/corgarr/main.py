@@ -1,4 +1,5 @@
 import logging
+import threading
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException
@@ -22,9 +23,11 @@ async def lifespan(app: FastAPI):
     scheduler = None
     if env.scheduler:
         from .jobs import scheduler as jobs
+        from .jobs import tasks
         from .sources import suwayomi
 
         scheduler = jobs.start()
+        threading.Thread(target=tasks.rematch_packs, daemon=True).start()
         try:  # chapters must come out of Suwayomi as CBZ
             with SessionLocal() as db:
                 sw = suwayomi.from_settings(get_settings(db))

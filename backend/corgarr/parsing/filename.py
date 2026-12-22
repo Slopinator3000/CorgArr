@@ -33,6 +33,8 @@ class Parsed:
     year: int | None
     format: str  # issue | tpb | volume | hardcover | omnibus
     extra: str | None = None  # a variant label next to the number: "Noir Edition", "Director's Cut"
+    version: str | None = None  # a printing with its own numbering: "2-in-1"
+    folder_year: int | None = None  # first year in brackets on the nearest folder that has one
 
     @property
     def is_collected(self) -> bool:
@@ -60,8 +62,38 @@ def normalize(title: str) -> str:
     return re.sub(r"\s+", " ", title).strip()
 
 
+def _folder_year(p: PurePosixPath) -> int | None:
+    for folder in p.parents:
+        if m := _YEAR.search(" ".join(_BRACKETS.findall(folder.name))):
+            return int(m.group(1))
+    return None
+
+
+_COMBINED = re.compile(r"\b([2-9])[\s-]*in[\s-]*1\b(?:\s+(?:edition|omnibus))?", re.I)
+
+
+def combined_version(text: str) -> str | None:
+    """"2-in-1" when a name says it is a printing with several volumes per book."""
+    m = _COMBINED.search(text)
+    return f"{m.group(1)}-in-1" if m else None
+
+
 def parse(path: str) -> Parsed | None:
     """Parse one file path. Returns None for files that are not comic archives."""
+    p = PurePosixPath(path.replace("\\", "/"))
+    version = combined_version(p.stem.replace("_", " "))
+    if not version:
+        parsed = _parse(path)
+        if parsed:
+            parsed.folder_year = _folder_year(p)
+        return parsed
+    parsed = _parse((p.parent / (_COMBINED.sub(" ", p.stem.replace("_", " ")) + p.suffix)).as_posix())
+    if parsed:
+        parsed.version, parsed.format, parsed.folder_year = version, "omnibus", _folder_year(p)
+    return parsed
+
+
+def _parse(path: str) -> Parsed | None:
     p = PurePosixPath(path.replace("\\", "/"))
     if p.suffix.lower() not in EXTENSIONS:
         return None

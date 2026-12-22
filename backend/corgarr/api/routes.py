@@ -11,11 +11,11 @@ from ..db import get_db
 from ..decision import engine
 from ..jobs import tasks
 from ..metadata import base as metadata
+from ..metadata import combined
 from ..importer import library_import
 from ..models import (FORMATS, Collection, CollectionEntry, Edition, FormatProfile, Grab, History, Indexer, Issue,
                       LibraryFile, Request, Series, Torrent, TorrentFile, User, log)
 from ..models import sort_key
-from ..parsing import release as release_names
 from ..parsing.filename import normalize
 from ..sources import indexers, qbittorrent, suwayomi, torrent_packs
 from ..util import safe_error
@@ -29,6 +29,15 @@ def _or_404(obj, what: str):
     if obj is None:
         raise HTTPException(404, f"{what} not found")
     return obj
+
+
+def _library_online(db: Session) -> None:
+    from ..importer import pipeline
+
+    try:
+        pipeline.require_library(db)
+    except pipeline.LibraryOffline as exc:
+        raise HTTPException(409, str(exc))
 
 
 def _upstream(fn, *args, **kwargs):
@@ -324,6 +333,8 @@ def _series_detail(db: Session, s: Series) -> dict:
     for f in db.query(LibraryFile).filter(LibraryFile.recycled.is_(False), LibraryFile.edition_id.in_(
             [e.id for e in s.editions] or [-1])):
         files[f.edition_id] = f.path
+    in_packs = {row.edition_id for row in db.query(TorrentFile.edition_id).filter(
+        TorrentFile.status == "indexed", TorrentFile.edition_id.in_([e.id for e in s.editions] or [-1]))}
     issues = sorted(s.issues, key=lambda i: (i.sort is None, i.sort or 0, i.number))
     return _series_summary(db, s) | {
         "description": s.description,
@@ -335,9 +346,21 @@ def _series_detail(db: Session, s: Series) -> dict:
         } for i in issues],
         "editions": [{
             "id": e.id, "format": e.format, "title": e.title, "number": e.number,
-            "issue_ids": e.issue_ids, "have": e.id in files,
-        } for e in sorted(s.editions, key=lambda e: (e.format, float(e.number) if (e.number or "").replace(".", "", 1).isdigit() else 0))],
+            "issue_ids": e.issue_ids, "have": e.id in files, "version": e.version, "in_pack": e.id in in_packs,
+        } for e in sorted(s.editions, key=lambda e: (e.version or "", e.format, float(e.number) if (e.number or "").replace(".", "", 1).isdigit() else 0))],
     }
+
+
+def _adopt_files(db: Session, series: Series) -> None:
+    """Record files already in the series' folder, so they are not downloaded a second time."""
+    from ..importer import pipeline
+
+    db.flush()
+    folder = pipeline.library_path(series, None, Edition(format="volume", title="x", number="1"), ".cbz").parent
+    if folder.is_dir():
+        found = pipeline.adopt(db, folder, only=series)
+        if found:
+            log(db, "scan", f"'{series.title}' already has {found} file(s) in the library")
 
 
 def _create_series(db: Session, provider: str, provider_id: str, monitor: bool) -> Series:
@@ -351,6 +374,7 @@ def _create_series(db: Session, provider: str, provider_id: str, monitor: bool) 
     series = Series(kind=data.kind, title=data.title, provider=provider, provider_id=provider_id, monitored=monitor)
     db.add(series)
     metadata.apply(db, series, data, monitor_new=monitor)
+    _adopt_files(db, series)
     log(db, "series", f"Added '{series.title}' with {len(series.issues)} issue(s)")
     db.commit()
     return series
@@ -434,6 +458,7 @@ def delete_series(series_id: int, files: str = "keep", db: Session = Depends(get
     issue_ids = [i.id for i in series.issues] or [-1]
     edition_ids = [e.id for e in series.editions] or [-1]
     if files != "keep":
+        _library_online(db)
         records = db.query(LibraryFile).filter(
             LibraryFile.recycled.is_(False),
             LibraryFile.issue_id.in_(issue_ids) | LibraryFile.edition_id.in_(edition_ids)).all()
@@ -531,7 +556,7 @@ def series_releases(series_id: int, issue_id: int | None = None, indexers_too: b
         errors += indexer_errors
         loaded = {t.infohash for t in db.query(Torrent)}
         for r in releases:
-            info = release_names.read(series.title, r.title)
+            info = indexers.read(series, r.title)
             holds = None  # for one issue: yes, no, or None when the title does not settle it
             if info and issue:
                 if issue.id in indexers.issues_in(series, info):
@@ -610,6 +635,36 @@ class EditionBody(BaseModel):
     number: str | None = None
     first_issue: float | None = None  # contents: every issue numbered first..last
     last_issue: float | None = None
+    version: str | None = None  # "2-in-1"; left out on an update, the version stays
+
+
+class VolumeEnds(BaseModel):
+    last_chapters: list[float]  # the last chapter of volume 1, 2, 3 ...
+
+
+@router.post("/series/{series_id}/editions/contents")
+def set_volume_contents(series_id: int, body: VolumeEnds, db: Session = Depends(get_db), _: User = admin_dep):
+    """Set the contents of all single volumes at once: each runs from the end of the one before it."""
+    series = _or_404(db.get(Series, series_id), "Series")
+    ends = body.last_chapters
+    if not ends or any(b <= a for a, b in zip(ends, ends[1:])):
+        raise HTTPException(422, "Give the last chapter of each volume in order, each higher than the one before")
+    singles = {e.number: e for e in series.editions if e.format == "volume" and not e.version}
+    previous = -1.0
+    for n, end in enumerate(ends, 1):
+        edition = singles.get(str(n))
+        if not edition:
+            edition = Edition(format="volume", title=f"Vol. {n}", number=str(n))
+            series.editions.append(edition)
+            db.flush()
+        metadata.set_edition_range(db, edition, series, previous + 0.001, end)
+        edition.by_hand = True
+        previous = end
+    db.flush()
+    combined.fill(db, series)
+    db.commit()
+    tasks.library_changed()
+    return _series_detail(db, series)
 
 
 @router.post("/series/{series_id}/editions")
@@ -617,11 +672,14 @@ def create_edition(series_id: int, body: EditionBody, db: Session = Depends(get_
     series = _or_404(db.get(Series, series_id), "Series")
     if body.format not in FORMATS or body.format == "issue":
         raise HTTPException(422, "Format must be tpb, volume, hardcover or omnibus")
-    edition = Edition(format=body.format, title=body.title, number=body.number)
+    edition = Edition(format=body.format, title=body.title, number=body.number, version=(body.version or "").strip() or None)
     series.editions.append(edition)
     db.flush()
     if body.first_issue is not None and body.last_issue is not None:
         metadata.set_edition_range(db, edition, series, body.first_issue, body.last_issue)
+        edition.by_hand = True
+    db.flush()
+    combined.fill(db, series)
     db.commit()
     tasks.library_changed()
     return _series_detail(db, series)
@@ -635,6 +693,9 @@ def update_edition(edition_id: int, body: EditionBody, db: Session = Depends(get
     edition.format, edition.title, edition.number = body.format, body.title, body.number
     if body.first_issue is not None and body.last_issue is not None:
         metadata.set_edition_range(db, edition, edition.series, body.first_issue, body.last_issue)
+        edition.by_hand = True
+    db.flush()
+    combined.fill(db, edition.series)
     db.commit()
     tasks.library_changed()
     return _series_detail(db, edition.series)
@@ -654,6 +715,7 @@ def edition_to_issue(edition_id: int, db: Session = Depends(get_db), _: User = a
     from ..models import sort_key
 
     edition = _or_404(db.get(Edition, edition_id), "Edition")
+    _library_online(db)
     series = edition.series
     target = sort_key(edition.number)
     issue = next((i for i in series.issues
@@ -692,7 +754,7 @@ def delete_edition(edition_id: int, db: Session = Depends(get_db), _: User = adm
     series = edition.series
     if db.query(LibraryFile).filter_by(edition_id=edition.id, recycled=False).count():
         raise HTTPException(409, "This edition has a file in the library")
-    db.query(TorrentFile).filter_by(edition_id=edition.id).update({"edition_id": None, "manual": False})
+    db.query(TorrentFile).filter_by(edition_id=edition.id).update({"edition_id": None, "manual": True})
     db.query(CollectionEntry).filter_by(edition_id=edition.id).delete()
     db.query(LibraryFile).filter_by(edition_id=edition.id).delete()
     db.query(Grab).filter_by(edition_id=edition.id).delete()
@@ -1410,4 +1472,7 @@ def history(db: Session = Depends(get_db), _: User = admin_dep):
 def run_task(name: str, _: User = admin_dep):
     if name not in tasks.TASKS:
         raise HTTPException(404, "Unknown task")
-    return {"result": tasks.TASKS[name]()}
+    try:
+        return {"result": tasks.TASKS[name]()}
+    except ValueError as exc:  # the library share is offline
+        raise HTTPException(409, str(exc))

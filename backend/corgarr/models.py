@@ -91,7 +91,10 @@ class Edition(Base):
     format: Mapped[str] = mapped_column(String(16))
     title: Mapped[str] = mapped_column(String(256))
     number: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    # A printing with its own numbering: "2-in-1" no. 4 holds volumes 7 and 8. None: the standard one.
+    version: Mapped[str | None] = mapped_column(String(32), nullable=True)
     provider_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    by_hand: Mapped[bool | None] = mapped_column(Boolean, nullable=True)  # a person set the contents
 
     series: Mapped[Series] = relationship(back_populates="editions")
     issue_links: Mapped[list["EditionIssue"]] = relationship(cascade="all, delete-orphan")

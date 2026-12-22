@@ -8,8 +8,8 @@ from sqlalchemy.orm import Session
 from ..config import flag, get_settings
 from ..db import SessionLocal
 from ..decision import engine
-from ..importer import pipeline
-from ..models import Edition, Grab, Issue, Series, log  # noqa: F401  (Issue is used by search_now)
+from ..importer import convert, pipeline
+from ..models import Edition, Grab, History, Issue, Series, log  # noqa: F401  (Issue is used by search_now)
 from ..sources import indexers, qbittorrent, suwayomi, torrent_packs
 from ..util import safe_error
 
@@ -98,6 +98,17 @@ def _targets(db: Session, g: Grab):
 def sync_downloads() -> None:
     with _lock, SessionLocal() as db:
         settings = get_settings(db)
+        ready = True
+        if db.query(Grab).filter_by(status="pending").count():
+            try:
+                pipeline.require_library(db)
+            except pipeline.LibraryOffline as exc:
+                ready = False  # downloads wait; nothing is imported into an empty mount point
+                last = db.query(History).order_by(History.id.desc()).first()
+                message = f"Imports are paused. {exc}"
+                if not last or last.message != message:
+                    log(db, "error", message)
+            db.commit()
 
         def pack_done(g: Grab, local: Path) -> None:
             series, issue, edition = _targets(db, g)
@@ -107,8 +118,14 @@ def sync_downloads() -> None:
         def chapter_done(g: Grab, sw: suwayomi.Suwayomi) -> None:
             series, issue, edition = _targets(db, g)
             dest = pipeline.library_path(series, issue, edition, ".cbz")
-            sw.save_cbz(int(g.ref), dest)
-            pipeline.register(db, settings, series, issue, edition, dest, g.format, "suwayomi", write_comicinfo=True)
+            staged = pipeline.staging_path(dest)
+            try:
+                sw.save_cbz(int(g.ref), staged)
+                convert.check_zip(staged)
+                pipeline.install(db, settings, series, issue, edition, staged, dest, g.format, "suwayomi",
+                                 own_copy=True, checked=True)
+            finally:
+                staged.unlink(missing_ok=True)
             g.status, g.progress = "done", 1.0
 
         qb = qbittorrent.from_settings(settings)
@@ -116,12 +133,13 @@ def sync_downloads() -> None:
             try:
                 if torrent_packs.index_pending(db, qb):
                     threading.Thread(target=search_wanted, daemon=True).start()
-                torrent_packs.poll(db, qb, settings, pack_done)
+                if ready:
+                    torrent_packs.poll(db, qb, settings, pack_done)
             except Exception:
                 db.rollback()
                 logger.exception("qBittorrent sync failed")
         sw = suwayomi.from_settings(settings)
-        if sw and db.query(Grab).filter_by(source="suwayomi", status="pending").count():
+        if sw and ready and db.query(Grab).filter_by(source="suwayomi", status="pending").count():
             try:
                 suwayomi.poll(db, sw, chapter_done)
             except Exception:
@@ -132,6 +150,15 @@ def sync_downloads() -> None:
 def scan_library() -> int:
     with _lock, SessionLocal() as db:
         return pipeline.scan_library(db, get_settings(db))
+
+
+def rematch_packs() -> None:
+    """Match indexed pack files again; at startup this applies what a new version can tell apart."""
+    try:
+        with _lock, SessionLocal() as db:
+            torrent_packs.rematch(db)
+    except Exception:
+        logger.exception("matching pack files failed")
 
 
 def library_changed() -> None:
