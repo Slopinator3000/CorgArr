@@ -4,7 +4,7 @@ import { Link } from "react-router-dom";
 import { api, type SourceLink } from "../api";
 import { Badge, Button, Empty, ErrorNote, Loading, post, useAction } from "../ui";
 
-export type Source = { id: string; displayName: string; kind: "comic" | "manga" | "both" };
+export type Source = { id: string; displayName: string; kind: "comic" | "manga" | "both"; isConfigurable: boolean };
 type Chapter = {
   chapter_id: number; name: string; number: number; scanlator: string | null; issue_id: number | null;
   issue_number: string | null; have: boolean; downloading: boolean; duplicate: boolean; coming: boolean;

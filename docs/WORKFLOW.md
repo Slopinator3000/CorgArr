@@ -106,7 +106,8 @@ Once the file list is indexed, step 3 runs again for the series, and for the one
 - A comic is linked if the title names the very year the run began; Amazing Spider-Man began anew in 2014 and in 2015. If both ComicVine and the source name the makers, one has to be the same. A title without a year, or a year off, is for an admin to choose. Annuals and collections listed among the issues do not count as issues.
 - Of several sure ones, the source with most of the missing chapters is linked.
 - Anything less sure is not linked. It shows as a notice, and an admin chooses on the series page.
-- Not found is tried again after three days, or when an extension is installed; a source that failed, after six hours.
+- Not found is tried again after three days; a source that failed, after six hours. Both are tried again at the next search when an extension is installed or the settings of a source change.
+- A source can have settings of its own, such as a server address or a login. They are kept in Suwayomi and are set under Settings, Suwayomi, Sources. **Test source** asks it for its popular titles. `[sources/source_settings.py]`
 - This covers series added or approved from this version on. For older ones, and to look at once, press **Find automatically** in the Suwayomi window. A series a person unlinked is left alone. The whole can be turned off under Settings, Suwayomi.
 
 ### 6. Packs

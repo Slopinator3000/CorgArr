@@ -100,5 +100,6 @@ The menu shows how many requests wait and how many downloads failed.
 - Everything works at 375 px wide without sideways scrolling, and by keyboard. An open window holds the focus and gives it back on closing. Focus is always visible.
 - A page has a loading, an empty and an error state. An empty state says what to do next.
 - Losing typed data, or a bulk change, asks first. Unsaved settings are marked, and leaving them asks.
-- A test button tests what is on the screen, not what was saved.
+- A test button tests what is on the screen, not what was saved. Suwayomi can only test a source with its saved settings, so there the button is off until the edits are saved.
+- A saved password or key is never sent to the browser. Its field is empty, says that one is saved, and has a button to remove it.
 - Dates and times are shown in the reader's own time zone.

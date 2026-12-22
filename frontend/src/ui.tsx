@@ -1,5 +1,5 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useLayoutEffect, useRef, type ButtonHTMLAttributes, type ReactNode } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, type ButtonHTMLAttributes, type ReactNode } from "react";
 import { Link, NavLink, useBlocker } from "react-router-dom";
 import { api, type Tone } from "./api";
 
@@ -52,15 +52,18 @@ export function Dialog({ title, onClose, wide, bare, children }: {
   }, []);
   return (
     <dialog ref={ref} aria-label={title} onCancel={(e) => { e.preventDefault(); onClose(); }}
+      // A second Escape closes it even where onClose asked and the answer was to stay. After a real close it is gone.
+      onClose={() => { if (ref.current && !ref.current.open) ref.current.showModal(); }}
       onMouseDown={(e) => { if (e.target === ref.current) onClose(); }}
       className={`m-auto max-h-[92dvh] w-full rounded-xl border border-line bg-main p-0 text-ink backdrop:bg-black/70 max-sm:mb-0 max-sm:max-w-full max-sm:rounded-b-none ${
         wide ? "sm:max-w-5xl" : "sm:max-w-3xl"}`}>
-      <div className="flex max-h-[92dvh] flex-col">
+      <div className="flex max-h-[calc(92dvh-2px)] flex-col">{/* less the border, or the window gets a second scrollbar */}
         {!bare && <div className="flex items-center gap-2 border-b border-line px-5 py-3">
           <h1 className="min-w-0 flex-1 truncate !text-base">{title}</h1>
           <Button onClick={onClose}>Close</Button>
         </div>}
-        <div className={`overflow-y-auto ${bare ? "" : "p-5"}`}>{children}</div>
+        {/* with a bar that stays at the bottom, a field reached with Tab stops above it */}
+        <div className={`overflow-y-auto has-[.sticky]:scroll-pb-32 ${bare ? "" : "p-5"}`}>{children}</div>
       </div>
     </dialog>
   );
@@ -83,6 +86,29 @@ export function TabLinks({ tabs }: { tabs: { to: string; label: string; count?: 
 
 export function Count({ n }: { n: number }) {
   return <span className="ml-1.5 rounded-full bg-neutral-fill px-1.5 py-0.5 text-xs text-white">{n}</span>;
+}
+
+/** A password or key. The server sends stars for a saved one. They never go into the field, where one could type
+ * between them; it stays empty and says that there is one. */
+export function Secret({ label, saved, value, onChange, disabled, children }: {
+  label: string; saved: string; value: string; onChange: (value: string) => void; disabled?: boolean; children?: ReactNode;
+}) {
+  const id = useId();
+  const kept = !!saved && value === saved;
+  return (
+    <div className="flex flex-col gap-1 text-sm">
+      <label htmlFor={id} className="break-words">{label}</label>
+      <div className="flex gap-2">
+        <input id={id} type="password" className="min-w-0 flex-1" autoComplete="new-password" disabled={disabled} value={kept ? "" : value}
+          placeholder={kept ? "Saved. Type to replace it" : saved && !value ? "Removed when you save" : undefined}
+          onChange={(e) => onChange(e.target.value || saved)} />
+        {saved && (kept || !value) && (
+          <Button type="button" disabled={disabled} aria-label={`${kept ? "Remove" : "Keep"}: ${label}`} onClick={() => onChange(kept ? "" : saved)}>{kept ? "Remove" : "Keep"}</Button>
+        )}
+      </div>
+      {children}
+    </div>
+  );
 }
 
 export function Loading({ children = "Loading…" }: { children?: ReactNode }) {

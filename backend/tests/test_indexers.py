@@ -137,6 +137,7 @@ def test_errors_never_show_api_keys(db):
 
     raw = "Client error '420' for url 'https://comicvine.gamespot.com/api/search/?api_key=SECRET123&format=json&query=x' For more information check: https://developer.mozilla.org/x"
     assert "SECRET123" not in safe_error(raw) and "api_key=(hidden)" in safe_error(raw) and "mozilla" not in safe_error(raw)
+    assert safe_error("Unexpected char 0xa0 at 36 in X-API-Key value: KEY9") == "Unexpected char 0xa0 at 36 in X-API-Key value"
     assert "KEY9" not in safe_error("GET http://prowlarr:9696/1/api?t=search&apikey=KEY9&q=saga failed")
 
     def refuse(request: httpx.Request):

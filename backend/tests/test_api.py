@@ -288,6 +288,20 @@ def test_suwayomi_errors_are_readable():
     assert readable(other) == "HTTP error 404"
     assert readable("Source not found") == "Source not found"
 
+    def chain(*causes):
+        return ("Exception while fetching data (/fetchSourceManga) : An exception happened\r\n\r\ncom.a.a.b.g: An exception happened\n"
+                "\tat com.a.a.a.n.a(Unknown Source)\n" + "".join(f"Caused by: {c}\n\tat b.c(Unknown Source)\n\t... 5 more\n" for c in causes))
+
+    network = "com.a.a.b.d: Failed to execute GraphQL http network request"
+    assert "Nothing answers at 127.0.0.1:1." in readable(chain(
+        network, "java.net.ConnectException: Failed to connect to /127.0.0.1:1", "java.net.ConnectException: Connection refused (connect failed)"))
+    assert "“no-such-host”" in readable(chain(network, "java.net.UnknownHostException: no-such-host: Name or service not known"))
+    assert readable(chain("com.a.a.b.c: Http request failed with status code `405`")) == "Http request failed with status code `405`"
+    assert readable(chain()) == "An exception happened"
+    login = ("Exception while fetching data (/fetchSourceManga) : Login Failed. Check Address and Credentials\r\n\r\njava.io.IOException: Login Failed. "
+             "Check Address and Credentials\n\tat a.b.c(Unknown Source)\n\tat eu.kanade.tachiyomi.network.interceptor.CloudflareInterceptor.intercept(CloudflareInterceptor.kt:44)")
+    assert readable(login) == "Login Failed. Check Address and Credentials"
+
 
 def test_flaresolverr_settings_push_to_suwayomi():
     import httpx

@@ -2,7 +2,8 @@ import { useQuery } from "@tanstack/react-query";
 import { useCallback, useEffect, useState } from "react";
 import { Link, useLocation } from "react-router-dom";
 import { api, FORMAT_LABEL, type Profile, type User } from "../api";
-import { Badge, Button, Empty, ErrorNote, Loading, post, useAction, useUnsaved } from "../ui";
+import { Badge, Button, Empty, ErrorNote, Loading, post, Secret, useAction, useUnsaved } from "../ui";
+import SourceSettings from "./SourceSettings";
 import type { Source } from "./SuwayomiTab";
 
 const FIELDS: { key: string; label: string; hint?: string; secret?: boolean; toggle?: boolean; group: string }[] = [
@@ -61,10 +62,13 @@ function SettingsForm({ groups, test }: { groups: string[]; test?: "qbittorrent"
                   onChange={(e) => setForm({ ...form, [f.key]: String(e.target.checked) })} />
                 {f.label}
               </label>
+            ) : f.secret ? (
+              <Secret key={f.key} label={f.label} saved={saved.data?.[f.key] ?? ""} value={form[f.key] ?? saved.data?.[f.key] ?? ""}
+                onChange={(v) => setForm({ ...form, [f.key]: v })} />
             ) : (
               <label key={f.key} className={`flex flex-col gap-1 text-sm ${f.hint ? "sm:col-span-2" : ""}`}>
                 {f.label}
-                <input type={f.secret ? "password" : f.key === "stall_minutes" || f.key === "flaresolverr_timeout" ? "number" : "text"} min={0} step={1} value={form[f.key] ?? ""} autoComplete="off"
+                <input type={f.key === "stall_minutes" || f.key === "flaresolverr_timeout" ? "number" : "text"} min={0} step={1} value={form[f.key] ?? ""} autoComplete="off"
                   onChange={(e) => setForm({ ...form, [f.key]: e.target.value })} />
                 {f.hint && <span className="text-xs text-muted">{f.hint}</span>}
               </label>
@@ -237,8 +241,9 @@ function Indexers() {
 
 type Extension = { pkgName: string; name: string; lang: string; versionName: string; isInstalled: boolean; hasUpdate: boolean; isObsolete: boolean };
 
-/** What each installed source is used for, so a comic is never offered a manga site and the reverse. */
-function SourceKinds() {
+/** What each installed source is used for, so a comic is never offered a manga site and the reverse, and its own settings. */
+function Sources() {
+  const [open, setOpen] = useState<Source | null>(null);
   const sources = useQuery({ queryKey: ["sw-sources", "all"], queryFn: () => api<Source[]>("/suwayomi/sources"), retry: false });
   const set = useAction(
     (v: { id: string; kind: string }) => api(`/suwayomi/sources/${v.id}/kind`, { method: "PUT", body: { kind: v.kind } }),
@@ -246,27 +251,32 @@ function SourceKinds() {
   );
   return (
     <>
-      <h2>Sources: used for</h2>
+      <h2>Sources</h2>
       <p className="mb-2 text-sm text-muted">
         Each installed extension provides one or more sources. Say whether a source serves comics or manga; a series is
-        then only offered the sources of its own kind.
+        then only offered the sources of its own kind. Some sources have settings of their own, such as a server address
+        or a login.
       </p>
       <ErrorNote error={sources.error ?? set.error} />
       {sources.isLoading && <Loading />}
       {sources.data?.length === 0 && <Empty>No sources yet. Install an extension above.</Empty>}
       <ul className="max-w-2xl text-sm">
         {sources.data?.map((s) => (
-          <li key={s.id} className="flex items-center gap-2 border-t border-line py-1.5">
-            <span className="min-w-0 flex-1 truncate">{s.displayName}</span>
+          <li key={s.id} className="flex flex-wrap items-center gap-2 border-t border-line py-1.5">
+            <span className="min-w-0 flex-1 truncate max-sm:basis-full">{s.displayName}</span>
             <select value={s.kind} disabled={set.isPending} aria-label={`${s.displayName} is used for`}
               onChange={(e) => set.mutate({ id: s.id, kind: e.target.value })}>
               <option value="both">Comics and manga</option>
               <option value="comic">Comics only</option>
               <option value="manga">Manga only</option>
             </select>
+            <span className="w-20 text-right">
+              {s.isConfigurable && <Button aria-label={`Settings of ${s.displayName}`} onClick={() => setOpen(s)}>Settings</Button>}
+            </span>
           </li>
         ))}
       </ul>
+      {open && <SourceSettings source={open} onClose={() => setOpen(null)} />}
     </>
   );
 }
@@ -404,7 +414,7 @@ export default function Settings() {
         {tab === "client" && <SettingsForm groups={["qBittorrent"]} test="qbittorrent" />}
         {tab === "indexers" && <Indexers />}
         {tab === "metadata" && <SettingsForm groups={["Metadata"]} />}
-        {tab === "suwayomi" && (<><SettingsForm groups={["Suwayomi", "FlareSolverr"]} test="suwayomi" /><Extensions /><SourceKinds /></>)}
+        {tab === "suwayomi" && (<><SettingsForm groups={["Suwayomi", "FlareSolverr"]} test="suwayomi" /><Extensions /><Sources /></>)}
         {tab === "profiles" && <Profiles />}
         {tab === "users" && <Users />}
       </div>

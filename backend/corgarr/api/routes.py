@@ -20,7 +20,7 @@ from ..models import (FORMATS, Blocked, Collection, CollectionEntry, Edition, Fo
                       LibraryFile, Request, Series, SeriesSearch, SeriesSearch, Torrent, TorrentFile, User, log)
 from ..models import naive_now, sort_key
 from ..parsing.filename import normalize
-from ..sources import blocklist, indexers, qbittorrent, suwayomi, torrent_packs
+from ..sources import blocklist, indexers, qbittorrent, source_settings, suwayomi, torrent_packs
 from ..util import safe_error
 from . import notices as notice_board
 
@@ -1239,10 +1239,15 @@ def sw_extension_action(body: ExtensionAction, db: Session = Depends(get_db), _:
     if body.action not in ("install", "uninstall", "update"):
         raise HTTPException(422, "Action must be install, uninstall or update")
     _upstream(_sw(db).update_extension, body.pkg_name, body.action)
-    if body.action == "install":  # what was not found before may be on this one
-        db.query(Series).filter_by(link_state="none").update({"link_checked": None})
-        db.commit()
+    if body.action == "install":
+        _look_again(db)
     return {"ok": True}
+
+
+def _look_again(db: Session) -> None:
+    """A source is new or was set up: what was not found before may be on it."""
+    db.query(Series).filter(Series.link_state.in_(tuple(tasks.LINK_AGAIN))).update({"link_checked": None})
+    db.commit()
 
 
 @router.get("/suwayomi/sources")
@@ -1292,6 +1297,37 @@ def set_source_kind(source_id: str, body: SourceKind, db: Session = Depends(get_
         kinds[source_id] = body.kind
     set_settings(db, {"suwayomi_source_kinds": json.dumps(kinds)})
     return {"ok": True}
+
+
+@router.get("/suwayomi/sources/{source_id}/settings")
+def read_source_settings(source_id: str, db: Session = Depends(get_db), _: User = admin_dep):
+    """What the source itself lets one set, such as a server address or a login."""
+    return _upstream(source_settings.read, _sw(db), source_id)
+
+
+class SourceValues(BaseModel):
+    values: dict[str, bool | str | list[str]]
+
+
+@router.put("/suwayomi/sources/{source_id}/settings")
+def save_source_settings(source_id: str, body: SourceValues, db: Session = Depends(get_db), _: User = admin_dep):
+    def save() -> dict:
+        try:
+            return source_settings.save(_sw(db), source_id, body.values)
+        except source_settings.Invalid as exc:
+            raise HTTPException(422, str(exc))
+
+    out = _upstream(save)
+    if out["changed"]:
+        suwayomi.forget_chapters()
+        _look_again(db)
+    return out
+
+
+@router.post("/suwayomi/sources/{source_id}/test")
+def test_source(source_id: str, db: Session = Depends(get_db), _: User = admin_dep):
+    """Ask the source for its popular titles, with the settings that are saved."""
+    return {"titles": _upstream(_sw(db).popular, source_id)}
 
 
 def _chapters(db: Session, series: Series) -> list[dict]:

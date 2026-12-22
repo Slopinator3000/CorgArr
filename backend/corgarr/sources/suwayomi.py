@@ -16,16 +16,42 @@ from .torrent_packs import after_gap, drop_stalled, fail, stalled
 logger = logging.getLogger("corgarr.suwayomi")
 
 
+# "currentValue" and "default" have another type in each of these, so they need names of their own.
+_SOURCE = """id displayName preferences { __typename
+ ... on SwitchPreference { key title summary visible enabled on: currentValue }
+ ... on CheckBoxPreference { key title summary visible enabled on: currentValue }
+ ... on EditTextPreference { key title summary visible enabled text: currentValue dialogMessage }
+ ... on ListPreference { key title summary visible enabled text: currentValue entries entryValues }
+ ... on MultiSelectListPreference { key title summary visible enabled many: currentValue dialogMessage entries entryValues } }"""
+
+
 class SuwayomiError(RuntimeError):
     pass
 
 
+_CAUSES = (
+    (r"UnknownHostException: ([\w.-]+)", r"There is no server with the name “\1”. Check the address."),
+    (r"ConnectException: Failed to connect to [^/\s]*/?([\w.:\[\]-]+)", r"Nothing answers at \1. Check the address and that the server runs."),
+    (r"SocketTimeoutException|HttpTimeoutException", "The server took too long to answer."),
+)
+
+
 def readable(message: str) -> str:
     """A Suwayomi error without its Java stack trace, and in plain words where the cause is known."""
+    if "declared as a non null type" in message:
+        return "Suwayomi does not have this any more. Load the page again."
+    for cause, plain in _CAUSES:  # wherever it stands: the outermost error often says nothing
+        found = re.search(cause, message)
+        if found:
+            return found.expand(plain)
     text = re.split(r"\s+at\s+[\w.$]+\(", message, maxsplit=1)[0]
     text = re.sub(r"^Exception while fetching data \([^)]*\)\s*:\s*", "", text)
+    text = re.split(r"\r?\n\r?\n(?=[\w$]+(?:\.[\w$]+)+[:\s])", text)[0]  # Suwayomi puts the error once more below itself
+    deeper = re.findall(r"^Caused by: [\w.$]+: (.+)$", message, re.M)
+    if text.strip() in ("", "An exception happened") and deeper:
+        text = deeper[-1]
     text = re.sub(r"\s*\b[\w.]+(Exception|Error):.*$", "", text).strip() or message[:200]
-    if "cloudflare" in message.lower():
+    if "cloudflare" in message.replace("CloudflareInterceptor", "").lower():  # every request passes through that class
         return ("This source is behind Cloudflare's bot check, which Suwayomi does not pass. "
                 "Search another source for this title.")
     return text[:300]
@@ -36,7 +62,10 @@ class Suwayomi:
         self.http = httpx.Client(base_url=url.rstrip("/"), timeout=120, transport=transport)
 
     def gql(self, query: str, variables: dict | None = None) -> dict:
-        r = self.http.post("/api/graphql", json={"query": query, "variables": variables or {}})
+        try:
+            r = self.http.post("/api/graphql", json={"query": query, "variables": variables or {}})
+        except httpx.ConnectError as exc:
+            raise httpx.ConnectError("Suwayomi does not answer. It needs about a minute after CorgArr starts.") from exc
         r.raise_for_status()
         body = r.json()
         if body.get("errors"):
@@ -91,7 +120,23 @@ class Suwayomi:
         self.gql(q, {"id": pkg_name})
 
     def sources(self) -> list[dict]:
-        return self.gql("{ sources { nodes { id name lang displayName } } }")["sources"]["nodes"]
+        return self.gql("{ sources { nodes { id name lang displayName isConfigurable } } }")["sources"]["nodes"]
+
+    def preferences(self, source_id: str) -> dict:
+        """The settings a source has of its own, in its order."""
+        q = "query ($s: LongString!) { source(id: $s) { %s } }" % _SOURCE
+        return self.gql(q, {"s": str(source_id)})["source"]
+
+    def set_preference(self, source_id: str, place: int, field: str, gql_type: str, value) -> dict:
+        """Change one setting. place counts from the last list that Suwayomi gave of this source."""
+        q = ("mutation ($s: LongString!, $p: Int!, $v: %s!) { updateSourcePreference(input: {source: $s, "
+             "change: {position: $p, %s: $v}}) { source { %s } } }" % (gql_type, field, _SOURCE))
+        return self.gql(q, {"s": str(source_id), "p": place, "v": value})["updateSourcePreference"]["source"]
+
+    def popular(self, source_id: str) -> int:
+        """How many titles the source lists on its first page. Fails when it cannot be reached."""
+        q = "mutation ($s: LongString!) { fetchSourceManga(input: {source: $s, type: POPULAR, page: 1}) { mangas { id } } }"
+        return len(self.gql(q, {"s": str(source_id)})["fetchSourceManga"]["mangas"])
 
     # Manga and chapters -----------------------------------------------------
     def search(self, source_id: str, query: str, pages: int = 1) -> list[dict]:
@@ -201,6 +246,11 @@ def chapters_of(sw: Suwayomi, manga_id: int, now: bool = False) -> list[dict]:
     if now or not known or time.time() - known[0] > CHAPTERS_FOR:
         known = _chapters[manga_id] = (time.time(), sw.fetch_chapters(manga_id))
     return known[1]
+
+
+def forget_chapters() -> None:
+    """A source was set up differently, so its lists may be others now."""
+    _chapters.clear()
 
 
 def candidates(db: Session, sw: Suwayomi, series: Series, chapters: list[dict] | None = None) -> list[Candidate]:
