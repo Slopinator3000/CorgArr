@@ -136,6 +136,12 @@ def read_settings(db: Session = Depends(get_db), _: User = admin_dep):
 @router.put("/settings")
 def write_settings(values: dict[str, str], db: Session = Depends(get_db), _: User = admin_dep):
     set_settings(db, values)
+    # FlareSolverr and downloadAsCbz live in Suwayomi's own settings; push the current values over.
+    if any(k.startswith("flaresolverr") for k in values):
+        try:
+            suwayomi.from_settings(get_settings(db)).apply_flaresolverr(get_settings(db))
+        except Exception as exc:
+            raise HTTPException(502, f"Saved, but Suwayomi did not accept the FlareSolverr settings: {safe_error(exc)}")
     return read_settings(db)
 
 
@@ -149,7 +155,12 @@ def test_connections(db: Session = Depends(get_db), _: User = admin_dep):
     except Exception as exc:
         out["qbittorrent"] = f"Failed: {safe_error(exc)}"
     try:
-        out["suwayomi"] = f"OK, {len(suwayomi.from_settings(settings).sources())} source(s)"
+        sw = suwayomi.from_settings(settings)
+        out["suwayomi"] = f"OK, {len(sw.sources())} source(s)"
+        if flag(settings, "flaresolverr_enabled"):
+            state = sw.flaresolverr_status()
+            out["flaresolverr"] = (f"Suwayomi has it enabled at {state['flareSolverrUrl']}"
+                                   if state.get("flareSolverrEnabled") else "Suwayomi did not accept it; save the Suwayomi settings again")
     except Exception as exc:
         out["suwayomi"] = f"Failed: {safe_error(exc)}"
     return out

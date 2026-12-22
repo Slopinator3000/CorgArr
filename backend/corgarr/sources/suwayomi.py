@@ -40,6 +40,29 @@ class Suwayomi:
     def ensure_cbz(self) -> None:
         self.gql("mutation { setSettings(input: {settings: {downloadAsCbz: true}}) { clientMutationId } }")
 
+    def apply_flaresolverr(self, settings: dict) -> None:
+        """Write CorgArr's FlareSolverr settings into the headless Suwayomi server."""
+        from ..config import flag
+
+        enabled = flag(settings, "flaresolverr_enabled")
+        try:
+            timeout = max(1, int(settings.get("flaresolverr_timeout") or 60)) * 1000  # Suwayomi wants milliseconds
+        except ValueError:
+            timeout = 60000
+        url = (settings.get("flaresolverr_url") or "").strip()
+        if enabled and not url:
+            raise SuwayomiError("Enable FlareSolverr with an address, or turn it off.")
+        self.gql(
+            "mutation ($on: Boolean!, $url: String!, $t: Int!) { setSettings(input: {settings: {"
+            "flareSolverrEnabled: $on, flareSolverrUrl: $url, flareSolverrTimeout: $t, "
+            "flareSolverrAsResponseFallback: $on}}) { clientMutationId } }",
+            {"on": enabled, "url": url or "http://flaresolverr:8191", "t": timeout},
+        )
+
+    def flaresolverr_status(self) -> dict:
+        q = "{ settings { flareSolverrEnabled flareSolverrUrl flareSolverrTimeout } }"
+        return self.gql(q)["settings"]
+
     # Extensions and sources -------------------------------------------------
     def stores(self) -> list[dict]:
         return self.gql("{ extensionStores { nodes { indexUrl name } } }")["extensionStores"]["nodes"]

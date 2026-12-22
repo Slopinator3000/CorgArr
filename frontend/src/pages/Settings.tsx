@@ -14,6 +14,9 @@ const FIELDS: { key: string; label: string; hint?: string; secret?: boolean; tog
   { group: "Metadata", key: "metron_username", label: "Metron username" },
   { group: "Metadata", key: "metron_password", label: "Metron password", secret: true },
   { group: "Suwayomi", key: "suwayomi_url", label: "Server address", hint: "The built-in server is at http://127.0.0.1:4567." },
+  { group: "FlareSolverr", key: "flaresolverr_enabled", label: "Use FlareSolverr, so Suwayomi can reach sources behind Cloudflare's bot check", toggle: true },
+  { group: "FlareSolverr", key: "flaresolverr_url", label: "FlareSolverr address", hint: "For example http://flaresolverr:8191. Run your own FlareSolverr; CorgArr does not include one." },
+  { group: "FlareSolverr", key: "flaresolverr_timeout", label: "Timeout (seconds)" },
   { group: "Downloads", key: "indexer_auto_search", label: "Search the indexers for packs when a monitored issue is in no loaded pack", toggle: true },
   { group: "Requests", key: "auto_approve", label: "Approve user requests automatically", toggle: true },
   { group: "Files", key: "convert_to_cbz", label: "Convert CBR, CB7, CBT, RAR, 7z and ZIP files to verified CBZ when they enter the library", toggle: true },
@@ -353,7 +356,7 @@ export default function Settings() {
         {tab === "client" && <SettingsForm groups={["qBittorrent"]} test="qbittorrent" />}
         {tab === "indexers" && <Indexers />}
         {tab === "metadata" && <SettingsForm groups={["Metadata"]} />}
-        {tab === "suwayomi" && (<><SettingsForm groups={["Suwayomi"]} test="suwayomi" /><Extensions /><SourceKinds /></>)}
+        {tab === "suwayomi" && (<><SettingsForm groups={["Suwayomi", "FlareSolverr"]} test="suwayomi" /><Extensions /><SourceKinds /></>)}
         {tab === "profiles" && <Profiles />}
         {tab === "users" && <Users />}
       </div>

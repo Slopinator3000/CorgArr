@@ -47,6 +47,11 @@ DEFAULTS: dict[str, str] = {
     # Which kind of series each Suwayomi source serves: JSON {source id: "comic" | "manga"}.
     # A source that is not listed is offered for both.
     "suwayomi_source_kinds": "{}",
+    # FlareSolverr lets Suwayomi reach sources behind Cloudflare's bot check. Run your own
+    # FlareSolverr and put its address here; CorgArr pushes these into Suwayomi's own settings.
+    "flaresolverr_enabled": "false",
+    "flaresolverr_url": "http://flaresolverr:8191",
+    "flaresolverr_timeout": "60",
     # Search the indexers for packs when a monitored issue is in no loaded pack.
     "indexer_auto_search": "true",
     "auto_approve": "false",

@@ -28,6 +28,15 @@ services:
     # join that project's network:
     # networks: [vpn]
 
+  # Optional: a FlareSolverr for sources behind Cloudflare. Set its address in
+  # Settings, Suwayomi (http://flaresolverr:8191) and put it on the same network.
+  # flaresolverr:
+  #   image: ghcr.io/flaresolverr/flaresolverr:latest
+  #   container_name: flaresolverr
+  #   environment:
+  #     TZ: Etc/UTC
+  #   restart: unless-stopped
+
 # networks:
 #   vpn:
 #     external: true

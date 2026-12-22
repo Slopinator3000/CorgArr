@@ -287,3 +287,27 @@ def test_suwayomi_errors_are_readable():
     other = "Exception while fetching data (/fetchChapters) : HTTP error 404 java.lang.Exception: HTTP error 404 at a.b.c(Unknown Source)"
     assert readable(other) == "HTTP error 404"
     assert readable("Source not found") == "Source not found"
+
+
+def test_flaresolverr_settings_push_to_suwayomi():
+    import httpx
+
+    from corgarr.sources.suwayomi import Suwayomi, SuwayomiError
+
+    sent = {}
+
+    def handler(request: httpx.Request):
+        import json as _json
+        sent.update(_json.loads(request.content))
+        return httpx.Response(200, json={"data": {"setSettings": {"clientMutationId": None}}})
+
+    sw = Suwayomi("http://sw:4567", transport=httpx.MockTransport(handler))
+    sw.apply_flaresolverr({"flaresolverr_enabled": "true", "flaresolverr_url": "http://fs:8191", "flaresolverr_timeout": "45"})
+    assert sent["variables"] == {"on": True, "url": "http://fs:8191", "t": 45000}  # seconds to milliseconds
+
+    sw.apply_flaresolverr({"flaresolverr_enabled": "false", "flaresolverr_url": "", "flaresolverr_timeout": "x"})
+    assert sent["variables"]["on"] is False and sent["variables"]["t"] == 60000  # bad timeout falls back
+
+    import pytest
+    with pytest.raises(SuwayomiError, match="address"):
+        sw.apply_flaresolverr({"flaresolverr_enabled": "true", "flaresolverr_url": " "})

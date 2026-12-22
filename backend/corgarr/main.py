@@ -27,7 +27,9 @@ async def lifespan(app: FastAPI):
         scheduler = jobs.start()
         try:  # chapters must come out of Suwayomi as CBZ
             with SessionLocal() as db:
-                suwayomi.from_settings(get_settings(db)).ensure_cbz()
+                sw = suwayomi.from_settings(get_settings(db))
+                sw.ensure_cbz()
+                sw.apply_flaresolverr(get_settings(db))
         except Exception as exc:
             logger.warning("Suwayomi is not reachable yet: %s", exc)
     yield
