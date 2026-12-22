@@ -91,11 +91,11 @@ The menu shows how many requests wait and how many downloads failed.
 
 **Series page.** Header with the switches and actions, then two tabs: issues, and collected editions. Choosing a release and linking a source open in a window. A regular user sees the state of their request here and cannot ask twice.
 
-**Discover.** Searches comics and manga together. A regular user never sees a message about settings.
+**Discover.** Looks like Seerr: rows of posters, each with arrows. The order is recently added, requests, trending, new comics, popular, genres, new and top rated manga. A poster shows its kind and a sign for its state; pointing at it shows the summary and, for a regular user, a Request button. Without a mouse the title stands on the poster. It opens a window with a backdrop, genres and rating. A search or genre has its own address, so Back returns. Novels are not listed in the rows or genres. Searches comics and manga together. A regular user never sees a message about settings.
 
 ## Interface rules
 
-- Dark gunmetal surfaces. Mint marks the current page or tab and nothing else. Blue is for actions. Green, purple, red and grey are for states.
+- Dark gunmetal surfaces. Mint marks the current page or tab and nothing else. Blue is for actions. Green, purple, red and grey are for states. Only on Discover do colors decorate: the genre tiles and the comic and manga tags.
 - Everything works at 375 px wide without sideways scrolling, and by keyboard. An open window holds the focus and gives it back on closing. Focus is always visible.
 - A page has a loading, an empty and an error state. An empty state says what to do next.
 - Losing typed data, or a bulk change, asks first. Unsaved settings are marked, and leaving them asks.

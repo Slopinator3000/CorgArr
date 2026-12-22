@@ -34,7 +34,7 @@ Then, under **Settings**:
 
 ## Discover and requests
 
-Everyone lands on **Discover**: trending and popular manga from AniList, comics with an issue on sale in the last two weeks from ComicVine (when a key is set), and the library's latest additions. A card opens a summary with a **Request** button and shows whether the series is available, approved, being looked for or waiting for approval. Regular users see Discover, Requests, Collections and the series pages, where they can also request one issue or one collected edition. Everything else is for admins.
+Everyone lands on **Discover**: the library's latest additions, recent requests, trending, popular, new and top rated manga and manga genres from AniList, and comics with an issue on sale in the last two weeks from ComicVine (when a key is set). A card opens a summary with a **Request** button and shows whether the series is available, approved, being looked for or waiting for approval. Regular users see Discover, Requests, Collections and the series pages, where they can also request one issue or one collected edition. Everything else is for admins.
 
 ## Importing an existing collection
 

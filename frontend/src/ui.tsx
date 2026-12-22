@@ -40,7 +40,9 @@ export function ErrorNote({ error }: { error: unknown }) {
 }
 
 /** A window over the page. It holds the keyboard focus and gives it back on closing; Escape closes it. */
-export function Dialog({ title, onClose, wide, children }: { title: string; onClose: () => void; wide?: boolean; children: ReactNode }) {
+export function Dialog({ title, onClose, wide, bare, children }: {
+  title: string; onClose: () => void; wide?: boolean; bare?: boolean; children: ReactNode;  // bare: no title bar, the content has its own
+}) {
   const ref = useRef<HTMLDialogElement>(null);
   useLayoutEffect(() => {
     const before = document.activeElement as HTMLElement | null;
@@ -54,11 +56,11 @@ export function Dialog({ title, onClose, wide, children }: { title: string; onCl
       className={`m-auto max-h-[92dvh] w-full rounded-xl border border-line bg-main p-0 text-ink backdrop:bg-black/70 max-sm:mb-0 max-sm:max-w-full max-sm:rounded-b-none ${
         wide ? "sm:max-w-5xl" : "sm:max-w-3xl"}`}>
       <div className="flex max-h-[92dvh] flex-col">
-        <div className="flex items-center gap-2 border-b border-line px-5 py-3">
+        {!bare && <div className="flex items-center gap-2 border-b border-line px-5 py-3">
           <h1 className="min-w-0 flex-1 truncate !text-base">{title}</h1>
           <Button onClick={onClose}>Close</Button>
-        </div>
-        <div className="overflow-y-auto p-5">{children}</div>
+        </div>}
+        <div className={`overflow-y-auto ${bare ? "" : "p-5"}`}>{children}</div>
       </div>
     </dialog>
   );

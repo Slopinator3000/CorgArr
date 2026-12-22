@@ -44,6 +44,19 @@
   h2 { @apply mb-2 mt-6 text-sm font-medium uppercase tracking-wide text-muted; }
 }
 
+/* Rows on Discover scroll sideways; the arrows and the cut-off last card show that. */
+@utility row-scroll {
+  display: flex;
+  overflow-x: auto;
+  scrollbar-width: none;
+  scroll-snap-type: x proximity;
+  &::-webkit-scrollbar { display: none; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, ::before, ::after { animation: none !important; transition: none !important; }
+}
+
 /* On a phone a table row becomes a card: cells stack, with their column name where it helps. */
 @media (max-width: 639px) {
   table.stack thead { display: none; }

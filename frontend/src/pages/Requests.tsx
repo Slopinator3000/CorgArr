@@ -1,16 +1,11 @@
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "react-router-dom";
-import { api, REQUEST_STATUS, units, type RequestStatus } from "../api";
+import { api, REQUEST_STATUS, units, type RequestRow } from "../api";
 import { useUser } from "../main";
 import { Badge, Button, Empty, ErrorNote, Loading, post, useAction } from "../ui";
 
-type Request = {
-  id: number; user: string; series_id: number; series: string; kind: string; target: string | null; issues: number; status: RequestStatus;
-  created: string; detail: { have: number; of: number; downloading: number; kept: boolean; looking: boolean } | null;
-};
-
 /** How an approved request is going, in words that are true. */
-function progress(r: Request) {
+function progress(r: RequestRow) {
   if (!r.detail) return null;
   const { have, of, downloading, kept, looking } = r.detail;
   if (of === 0) return `No ${units(r.kind)} are known yet`;
@@ -23,7 +18,7 @@ function progress(r: Request) {
 
 export default function Requests() {
   const admin = useUser().role === "admin";
-  const requests = useQuery({ queryKey: ["requests"], queryFn: () => api<Request[]>("/requests"), refetchInterval: 15000 });
+  const requests = useQuery({ queryKey: ["requests"], queryFn: () => api<RequestRow[]>("/requests"), refetchInterval: 15000 });
   const decide = useAction((v: { id: number; action: string }) => post(`/requests/${v.id}/${v.action}`), [["requests"], ["series"], ["notices"], ["discover"]]);
   return (
     <>

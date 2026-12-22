@@ -40,6 +40,7 @@ export type Status = "available" | "partial" | "requested" | "pending" | "lookin
 export type SearchResult = {
   provider: string; provider_id: string; kind: string; title: string; year: number | null;
   publisher: string | null; cover_url: string | null; issue_count: number | null; series_id: number | null; status?: Status; description?: string | null;
+  banner_url?: string | null; genres?: string[]; score?: number | null;
 };
 export type SearchAnswer = { results: SearchResult[]; errors: string[]; no_comics: boolean };
 
@@ -48,6 +49,12 @@ export const FORMAT_LABEL: Record<string, string> = {
 };
 
 export type Tone = "good" | "busy" | "bad" | "muted";
+
+export type RequestRow = {
+  id: number; user: string; series_id: number; series: string; kind: string; target: string | null; issues: number; status: RequestStatus;
+  cover_url: string | null; year: number | null;
+  created: string; detail: { have: number; of: number; downloading: number; kept: boolean; looking: boolean } | null;
+};
 
 /** One wording per state, used on every page. */
 export const STATUS: Record<Exclude<Status, null>, { label: string; tone: Tone }> = {

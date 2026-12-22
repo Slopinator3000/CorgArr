@@ -1,7 +1,7 @@
 import { QueryClient, QueryClientProvider, useQuery, useQueryClient } from "@tanstack/react-query";
 import { createContext, useContext, useState, type FormEvent } from "react";
 import { createRoot } from "react-dom/client";
-import { createBrowserRouter, Link, Navigate, NavLink, Route, RouterProvider, Routes, useParams } from "react-router-dom";
+import { createBrowserRouter, Link, Navigate, NavLink, Route, RouterProvider, Routes, useLocation, useParams } from "react-router-dom";
 import { api, type User } from "./api";
 import "./index.css";
 import Collections from "./pages/Collections";
@@ -76,6 +76,7 @@ function SeriesPage() {
 function Shell({ user }: { user: User }) {
   const client = useQueryClient();
   const admin = user.role === "admin";
+  const wide = useLocation().pathname === "/";  // Discover's rows of posters use the whole screen
   const summary = useQuery({ queryKey: ["notices"], queryFn: () => api<Summary>("/notices"), enabled: admin, refetchInterval: 20000 });
   // A full reload drops every cached answer of the old session and shows the sign-in page.
   const signOut = async () => { await api("/auth/logout", { method: "POST" }); client.clear(); window.location.assign("/"); };
@@ -108,7 +109,7 @@ function Shell({ user }: { user: User }) {
           </div>
         </aside>
         <main className="min-w-0 flex-1 px-6 py-6 max-md:px-4">
-          <div className="mx-auto max-w-6xl">
+          <div className={`mx-auto ${wide ? "max-w-[120rem]" : "max-w-6xl"}`}>
             {admin && <Notices notices={summary.data?.notices ?? []} />}
             <Routes>
               <Route path="/" element={<Discover />} />

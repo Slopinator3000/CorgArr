@@ -361,7 +361,24 @@ def discover(db: Session = Depends(get_db), user: User = user_dep):
             break
     if recent:
         out.insert(0, {"title": "Recently added", "items": recent})
-    return {"sections": out, "errors": errors if user.role == "admin" else []}
+    order = ["Recently added", "Trending manga", "New comics this fortnight", "Popular manga", "New manga", "Top rated manga"]
+    out.sort(key=lambda s: order.index(s["title"]) if s["title"] in order else len(order))
+    return {"sections": out, "genres": metadata.GENRES, "errors": errors if user.role == "admin" else []}
+
+
+@router.get("/discover/genre/{genre}")
+def discover_genre(genre: str, db: Session = Depends(get_db), user: User = user_dep):
+    """Popular manga of one genre."""
+    if genre not in metadata.GENRES:
+        raise HTTPException(404, "There is no such genre")
+    try:
+        results = metadata.by_genre(genre)
+    except Exception as exc:
+        raise HTTPException(502, safe_error(exc) if user.role == "admin" else "This list cannot be shown just now. Try again later.")
+    in_library = {(s.provider, s.provider_id): s.id for s in db.query(Series)}
+    status = _statuses(db, user)
+    return {"results": [asdict(r) | {"series_id": (sid := in_library.get((r.provider, r.provider_id))), "status": status.get(sid)}
+                        for r in results]}
 
 
 @router.get("/search")
@@ -944,6 +961,7 @@ def _request(db: Session, r: Request) -> dict:
                   # Single issues are on disk and stay: the collected edition itself never comes.
                   "kept": bool(edition and have == len(ids) and not engine.profile_for(db, r.series).upgrade)}
     return {"id": r.id, "user": r.user.username, "series_id": r.series_id, "series": r.series.title, "kind": r.series.kind,
+            "cover_url": r.series.cover_url, "year": r.series.year,
             "issue_id": r.issue_id, "edition_id": r.edition_id, "status": r.status, "created": r.created.isoformat(),
             "target": f"#{issue.number}" if issue else edition.title if edition else None, "issues": len(ids), "detail": detail}
 

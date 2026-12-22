@@ -35,6 +35,9 @@ class SeriesResult:
     cover_url: str | None = None
     description: str | None = None
     issue_count: int | None = None
+    banner_url: str | None = None  # a wide picture, for backdrops
+    genres: list[str] = field(default_factory=list)
+    score: int | None = None  # readers' average, out of 100
 
 
 @dataclass
@@ -87,6 +90,23 @@ class Provider:
     def discover(self) -> dict[str, list[SeriesResult]]:
         """Lists for the Discover page, by heading. Empty when the source has none."""
         return {}
+
+
+GENRES = ("Action", "Adventure", "Comedy", "Drama", "Fantasy", "Horror", "Mystery", "Psychological", "Romance",
+          "Sci-Fi", "Slice of Life", "Sports", "Supernatural", "Thriller")
+_genre_cache: dict[str, tuple[float, list[SeriesResult]]] = {}
+
+
+def by_genre(genre: str) -> list[SeriesResult]:
+    """The most popular manga of a genre, cached like the Discover lists. Comic sources know no genres."""
+    import time
+
+    from .anilist import AniList
+
+    cached = _genre_cache.get(genre)
+    if not cached or time.time() - cached[0] > DISCOVER_TTL:
+        cached = _genre_cache[genre] = (time.time(), AniList().by_genre(genre))
+    return cached[1]
 
 
 _discover_cache: dict[str, tuple[float, dict[str, list[SeriesResult]]]] = {}

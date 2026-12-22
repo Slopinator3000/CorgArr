@@ -355,3 +355,24 @@ def test_all_volume_contents_in_one_go(client):
         "Saga Vol. 1": ["1", "2", "3"], "Vol. 1": ["1", "2"], "Vol. 2": ["3", "4"], "Vol. 3": ["5", "6"],
         "Vol. 1 (2-in-1)": ["1", "2", "3", "4"]}
     assert client.post(f"/api/series/{sid}/editions/contents", json={"last_chapters": [4, 2]}).status_code == 422
+
+
+def test_discover_rows_come_in_order_and_genres_are_listed(client, monkeypatch):
+    from corgarr.metadata import base
+    from corgarr.metadata.anilist import AniList
+
+    def answer(self, query, variables):
+        media = [{"id": 1, "title": {"romaji": "Berserk"}, "genres": ["Horror"], "bannerImage": "b.jpg", "averageScore": 93}]
+        return {k: {"media": media} for k in ("trending", "popular", "fresh", "top", "Page")}
+
+    monkeypatch.setattr(AniList, "_gql", answer)
+    monkeypatch.setattr(base, "_discover_cache", {})
+    monkeypatch.setattr(base, "_genre_cache", {})
+    _admin(client)
+    lists = AniList().discover()
+    monkeypatch.setattr(metadata, "discover", lambda settings: (dict(reversed(lists.items())), []))
+    body = client.get("/api/discover").json()
+    assert [s["title"] for s in body["sections"]] == ["Trending manga", "Popular manga", "New manga", "Top rated manga"]
+    item = client.get("/api/discover/genre/Horror").json()["results"][0]
+    assert (item["title"], item["banner_url"], item["score"], item["status"]) == ("Berserk", "b.jpg", 93, None)
+    assert client.get("/api/discover/genre/Nonsense").status_code == 404

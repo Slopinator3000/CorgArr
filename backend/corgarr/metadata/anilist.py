@@ -1,5 +1,6 @@
 """AniList provider for manga. Chapter counts for ongoing series come from MangaUpdates."""
 import re
+from datetime import date, timedelta
 
 import httpx
 
@@ -8,9 +9,16 @@ from .mangadex import volume_ranges
 from .mangaupdates import latest_chapter
 
 URL = "https://graphql.anilist.co"
-FIELDS = "id title { romaji english } synonyms startDate { year } chapters volumes coverImage { large } description(asHtml: false)"
+FIELDS = "id title { romaji english } synonyms startDate { year } chapters volumes coverImage { extraLarge large } "\
+         "bannerImage genres averageScore description(asHtml: false)"
 SEARCH = f"query ($q: String) {{ Page(perPage: 20) {{ media(search: $q, type: MANGA) {{ {FIELDS} }} }} }}"
-LIST = f"query ($sort: [MediaSort]) {{ Page(perPage: 24) {{ media(type: MANGA, sort: $sort, isAdult: false) {{ {FIELDS} }} }} }}"
+# Novels are left out: CorgArr files comics and manga only.
+LISTED = "type: MANGA, isAdult: false, format_not: NOVEL"
+LISTS = (("trending", "Trending manga", "sort: TRENDING_DESC"), ("popular", "Popular manga", "sort: POPULARITY_DESC"),
+         ("fresh", "New manga", "sort: POPULARITY_DESC, startDate_greater: $since"), ("top", "Top rated manga", "sort: SCORE_DESC"))
+DISCOVER = "query ($since: FuzzyDateInt) { " + " ".join(
+    f"{key}: Page(perPage: 24) {{ media({LISTED}, {rule}) {{ {FIELDS} }} }}" for key, _, rule in LISTS) + " }"
+GENRE = f"query ($genre: String) {{ Page(perPage: 48) {{ media({LISTED}, genre: $genre, sort: POPULARITY_DESC) {{ {FIELDS} }} }} }}"
 ONE = f"query ($id: Int) {{ Media(id: $id, type: MANGA) {{ {FIELDS} }} }}"
 
 
@@ -34,19 +42,22 @@ class AniList(Provider):
             provider="anilist", provider_id=str(m["id"]), kind="manga",
             title=m["title"].get("english") or m["title"].get("romaji") or "",
             year=(m.get("startDate") or {}).get("year"),
-            cover_url=(m.get("coverImage") or {}).get("large"),
+            cover_url=(m.get("coverImage") or {}).get("extraLarge") or (m.get("coverImage") or {}).get("large"),
             description=description, issue_count=m.get("chapters"),
+            banner_url=m.get("bannerImage"), genres=m.get("genres") or [], score=m.get("averageScore"),
         )
 
     def search(self, query: str) -> list[SeriesResult]:
         return [SeriesResult(**self._result(m)) for m in self._gql(SEARCH, {"q": query})["Page"]["media"]]
 
     def discover(self) -> dict[str, list[SeriesResult]]:
-        out = {}
-        for heading, sort in (("Trending manga", "TRENDING_DESC"), ("Popular manga", "POPULARITY_DESC")):
-            media = self._gql(LIST, {"sort": [sort]})["Page"]["media"]
-            out[heading] = [SeriesResult(**self._result(m)) for m in media]
-        return out
+        """All lists in one request. New means started within the last year."""
+        since = date.today() - timedelta(days=365)
+        data = self._gql(DISCOVER, {"since": int(since.strftime("%Y%m%d"))})
+        return {heading: [SeriesResult(**self._result(m)) for m in data[key]["media"]] for key, heading, _ in LISTS}
+
+    def by_genre(self, genre: str) -> list[SeriesResult]:
+        return [SeriesResult(**self._result(m)) for m in self._gql(GENRE, {"genre": genre})["Page"]["media"]]
 
     def fetch(self, provider_id: str) -> SeriesData:
         m = self._gql(ONE, {"id": int(provider_id)})["Media"]
