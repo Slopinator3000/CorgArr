@@ -148,6 +148,11 @@ function Indexers() {
     .then((r) => setTested((t) => ({ ...t, [id]: (r as { result: string }).result })))
     .catch((e: Error) => setTested((t) => ({ ...t, [id]: `Failed: ${e.message}` }))));
   const nyaa = form.kind === "nyaa";
+  const addNyaa = useAction(
+    () => (post("/indexers", { ...blank, kind: "nyaa", name: "Nyaa", url: "https://nyaa.si", categories: "3_1" }) as Promise<IndexerRow>)
+      .then((i) => { test.mutate(i.id); }),
+    [["indexers"]],
+  );
   return (
     <>
       
@@ -155,7 +160,10 @@ function Indexers() {
         Jackett and Prowlarr indexers are added by their Torznab address and API key. A torrent found by an indexer is
         loaded into qBittorrent as a pack with nothing downloading; CorgArr then turns on only the files it needs.
       </p>
-      <ErrorNote error={list.error ?? add.error ?? remove.error ?? toggle.error} />
+      <ErrorNote error={list.error ?? add.error ?? addNyaa.error ?? remove.error ?? toggle.error} />
+      {list.data && !list.data.some((i) => i.kind === "nyaa") && (
+        <p className="mb-3"><Button tone="primary" disabled={addNyaa.isPending} onClick={() => addNyaa.mutate()}>Add nyaa.si</Button></p>
+      )}
       {list.data?.length === 0 && <Empty>No indexers yet.</Empty>}
       <ul className="text-sm">
         {list.data?.map((i) => (

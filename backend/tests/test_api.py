@@ -333,3 +333,13 @@ def test_flaresolverr_ping(monkeypatch):
     monkeypatch.setattr(__import__("httpx"), "get", refuse)
     msg = routes._flaresolverr_ping("http://fs:8191")
     assert "Cannot reach http://fs:8191" in msg and "same Docker network" in msg
+
+
+def test_nyaa_is_recognised_however_it_is_pasted(client):
+    _admin(client)
+    for kind, url, category in (("torznab", "https://nyaa.si/?page=rss&q=x&c=3_0&f=0", "3_0"), ("nyaa", "nyaa.si", "3_1"),
+                                ("torznab", "https://nyaa.si", "3_1")):
+        made = client.post("/api/indexers", json={"name": "n", "kind": kind, "url": url, "categories": "3_1" if kind == "nyaa" else "7030"}).json()
+        assert (made["kind"], made["url"], made["categories"]) == ("nyaa", "https://nyaa.si", category)
+    jackett = "http://192.168.1.71:9117/api/v2.0/indexers/nyaasi/results/torznab/"
+    assert client.post("/api/indexers", json={"name": "j", "kind": "torznab", "url": jackett}).json()["kind"] == "torznab"

@@ -51,8 +51,8 @@ Under **Settings**, add Jackett or Prowlarr indexers by their Torznab address an
 ## Searching
 
 - **Automatic.** Every 15 minutes CorgArr checks loaded packs and linked Suwayomi sources for monitored issues, and twice a day it searches the indexers for series that still miss issues. **Search monitored** on a series page, **Auto** on an issue row, and the **Wanted** page start the same search at once, indexers included.
-- **Interactive, torrents.** The **Torrents** tab of a series, or **Pick** on an issue, lists every torrent release: files in loaded packs and torrents the indexers return. **Grab** downloads the one you choose, even where the automatic search would choose another. **Load pack** adds an indexer result to qBittorrent with nothing downloading, so its files can be picked.
-- **Suwayomi.** The **Suwayomi** tab of a series links it to its page on a source and lists that source's chapters, each with a download button, plus one for everything missing. Under Settings, Suwayomi, each source is marked as serving comics, manga or both, so a series is only offered sources of its own kind. On Discover, an admin can add a series and link its source in one step.
+- **Interactive, torrents.** **Interactive search** on a series, or **Pick** on an issue, lists every torrent release: files in loaded packs and torrents the indexers return. **Grab** downloads the one you choose, even where the automatic search would choose another. **Load pack** adds an indexer result to qBittorrent with nothing downloading, so its files can be picked.
+- **Suwayomi.** **Link Suwayomi** on a series links it to its page on a source and lists that source's chapters, each with a download button, plus one for everything missing. Under Settings, Suwayomi, each source is marked as serving comics, manga or both, so a series is only offered sources of its own kind. On Discover, an admin can add a series and link its source in one step.
 - **Wanted** lists monitored issues that are not on disk, by series.
 
 ## How it decides what to download

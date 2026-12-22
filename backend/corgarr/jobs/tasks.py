@@ -18,7 +18,7 @@ _lock = threading.Lock()  # jobs touch the same rows; run one at a time
 
 
 def search_series(db: Session, settings: dict[str, str], series: Series, qb=None, sw=None,
-                  only: set[int] | None = None, force: bool = False, query: str | None = None) -> int:
+                  only: set[int] | None = None, force: bool = False, issue_number: str | None = None) -> int:
     """Run the decision engine for one series and start the downloads it picks.
 
     By default it covers the monitored issues. only limits it to given issues, monitored or
@@ -46,7 +46,8 @@ def search_series(db: Session, settings: dict[str, str], series: Series, qb=None
     db.commit()
     # plan() raised cov for everything it picked; what is still -1 has no known release.
     if qb and (force or flag(settings, "indexer_auto_search")) and any(cov[i] == -1 for i in wanted):
-        search_series.loaded = indexers.auto_search(db, qb, settings["qbit_category"], series, force=force, query=query)
+        search_series.loaded = indexers.auto_search(db, qb, settings["qbit_category"], series, force=force,
+                                                     missing={i for i in wanted if cov[i] == -1}, issue_number=issue_number)
     return len(picked)
 
 
@@ -59,13 +60,13 @@ def search_now(series_id: int, issue_id: int | None = None) -> dict:
         settings = get_settings(db)
         series = db.get(Series, series_id)
         qb, sw = qbittorrent.from_settings(settings), suwayomi.from_settings(settings)
-        only = query = None
+        only = number = None
         if issue_id:
             issue = db.get(Issue, issue_id)
             only = {issue.id}
-            query = f"{series.title} {issue.number}"
+            number = issue.number
         search_series.loaded = 0
-        grabbed = search_series(db, settings, series, qb, sw, only=only, force=True, query=query)
+        grabbed = search_series(db, settings, series, qb, sw, only=only, force=True, issue_number=number)
         wanted = only or engine.wanted_ids(series)
         cov = engine.coverage(db, series, include_pending=True)
         return {"grabbed": grabbed, "loaded": search_series.loaded,

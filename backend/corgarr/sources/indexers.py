@@ -11,8 +11,8 @@ import httpx
 from defusedxml import ElementTree
 from sqlalchemy.orm import Session
 
-from ..models import Indexer, IndexerSeen, Series, SeriesSearch, log, now
-from ..parsing.filename import normalize
+from ..models import Indexer, IndexerSeen, Series, SeriesSearch, log, now, sort_key
+from ..parsing import release as release_names
 from ..util import safe_error
 from . import torrent_packs
 from .qbittorrent import QBit
@@ -27,6 +27,7 @@ NYAA_TRACKERS = [
 ]
 USER_AGENT = "CorgArr/0.1"
 SEARCH_EVERY_HOURS = 12
+NYAA_FEED_SIZE = 75  # entries nyaa puts in one feed
 MAX_AUTO_LOADS = 2  # torrents loaded per series per automatic search
 
 
@@ -130,14 +131,23 @@ def search_one(indexer: Indexer, query: str, transport=None) -> list[Release]:
         return parse_torznab(r.content, indexer)
 
 
-def search(db: Session, query: str) -> tuple[list[Release], list[str]]:
+def search(db: Session, query: str | list[str]) -> tuple[list[Release], list[str]]:
     """Search every enabled indexer. Returns (releases, error messages); best seeded first."""
-    found, errors = [], []
+    wanted = [query] if isinstance(query, str) else list(query)
+    by_guid: dict[tuple[int, str], Release] = {}
+    errors = []
     for indexer in db.query(Indexer).filter_by(enabled=True):
         try:
-            found += search_one(indexer, query)
+            for text in wanted:
+                results = search_one(indexer, text)
+                if indexer.kind == "nyaa" and len(results) >= NYAA_FEED_SIZE:
+                    # The feed holds only the newest entries and cannot be sorted or paged. For a
+                    # running series those are single chapters; packs are tagged "Digital".
+                    results += search_one(indexer, f"{text} digital")
+                by_guid.update({(r.indexer_id, r.guid): r for r in results})
         except Exception as exc:
             errors.append(f"{indexer.name}: {type(exc).__name__}: {safe_error(exc)}"[:300])
+    found = list(by_guid.values())
     found.sort(key=lambda r: -(r.seeders or 0))
     _recent.clear()
     _recent.update({(r.indexer_id, r.guid): r for r in found})
@@ -179,17 +189,34 @@ def load(db: Session, qb: QBit, category: str, release: Release):
 
 
 def title_matches(series_title: str, release_title: str) -> bool:
-    """True when the release name contains the series name as whole words."""
-    want, have = normalize(series_title), normalize(release_title.replace("_", " ").replace(".", " "))
-    return bool(want) and f" {want} " in f" {have} "
+    """True when the release is for this series, not one that merely shares words with it."""
+    return release_names.read(series_title, release_title) is not None
+
+
+def queries(series: Series, issue_number: str | None = None) -> list[str]:
+    """What to ask the indexers. Packs are titled by range, so one issue is also looked for by series."""
+    title = release_names.search_text(series.title)
+    return [f"{title} {issue_number}", title] if issue_number else [title]
+
+
+def issues_in(series: Series, info: "release_names.ReleaseInfo") -> set[int]:
+    """Issues of the series a release holds, as far as its title and the known editions tell."""
+    if info.whole_series:
+        return {i.id for i in series.issues}
+    out = {i.id for i in series.issues if info.has_chapter(i.sort)}
+    for edition in series.editions:
+        if info.has_volume(sort_key(edition.number)):
+            out.update(edition.issue_ids)
+    return out
 
 
 def auto_search(db: Session, qb: QBit, category: str, series: Series, force: bool = False,
-                query: str | None = None) -> int:
-    """Look for packs for a series that still misses issues.
+                missing: set[int] | None = None, issue_number: str | None = None) -> int:
+    """Look for packs that hold missing issues of a series.
 
     The scheduled search runs at most twice a day per series. force is a search the user
-    asked for: it runs now. query narrows it, for example to one issue ("Saga 12").
+    asked for: it runs now. missing: issue ids to find (default: all). issue_number also
+    looks for a release of that one issue.
     """
     if not db.query(Indexer).filter_by(enabled=True).count():
         return 0
@@ -201,21 +228,28 @@ def auto_search(db: Session, qb: QBit, category: str, series: Series, force: boo
         stamp.at = now()
     else:
         db.add(SeriesSearch(series_id=series.id, at=now()))
-    releases, errors = search(db, query or series.title)
+    releases, errors = search(db, queries(series, issue_number))
     for message in errors:
         log(db, "error", f"Indexer search failed: {message}")
-    loaded = 0
+    left = {i.id for i in series.issues} if missing is None else set(missing)
+    options = []
     for release in releases:
-        if loaded >= MAX_AUTO_LOADS:
+        info = release_names.read(series.title, release.title)
+        if info and release.seeders != 0 and not db.get(IndexerSeen, release.guid[:512]):
+            options.append((release, issues_in(series, info)))
+    loaded = 0
+    while options and left and loaded < MAX_AUTO_LOADS:
+        # The release that holds the most missing issues; the better seeded one on a tie.
+        best = max(options, key=lambda o: (len(o[1] & left), o[0].seeders or 0))
+        options.remove(best)
+        release, holds = best
+        if not holds & left:
             break
-        if not title_matches(series.title, release.title) or release.seeders == 0:
-            continue
-        if db.get(IndexerSeen, release.guid[:512]):
-            continue
         try:
             load(db, qb, category, release)
             log(db, "indexer", f"Loaded '{release.title}' from {release.indexer} for '{series.title}'")
             loaded += 1
+            left -= holds
         except Exception as exc:
             db.rollback()
             db.add(IndexerSeen(guid=release.guid[:512]))  # do not retry a broken release every run

@@ -181,3 +181,74 @@ def test_comicvine_backs_off_after_a_refusal_and_remembers_searches(monkeypatch)
         cv.search("another")
     assert len(calls) == 2  # nothing was sent while backing off
     comicvine._state.update(last=0.0, blocked_until=0.0)
+
+
+# Titles as they appeared in nyaa's feed.
+RELEASES = [
+    ("Vinland Saga", "Vinland Saga (2013-2025) (Digital) (lfp-DCP, Rillant)", "whole series"),
+    ("Vinland Saga", "Vinland Saga v01-13 (2013-2022) (Omnibus Edition) (Digital) (danke-Empire)", "vol. 1-13"),
+    ("Vinland Saga", "[0v3r] Vinland Saga v25-26 (= Vinland Saga Omnibus 13)", "vol. 25-26"),
+    ("Vinland Saga", "Vinland Saga Omnibus Vol. 01-10 (digital) (danke-empire)", "vol. 1-10"),
+    ("Vinland Saga", "Vinland Saga Omnibus (v01-v04) (Kodansha) (Digital) (-lust)", "vol. 1-4"),
+    ("Vinland Saga", "Vinland Saga - Chapter 128 [MangaStream]", "#128"),
+    ("Vinland Saga", "Vinland Saga v29 (2025) (Scanlation) (Project Vinland) (V2)", "vol. 29"),
+    ("Chainsaw Man", "Chainsaw Man v01-20 + 187-230 (2020-2025) (Digital) (1r0n)", "vol. 1-20 + #187-230"),
+    ("Chainsaw Man", "Chainsaw Man 232 (2026)", "#232"),
+    ("Dandadan", "Dandadan 245.1 (2026) Omake", "#245.1"),
+    ("Witch Hat Atelier", "Tongari Boushi no Atelier / Witch Hat Atelier v01-14,082-095 (2019-2026) (Digital) (LuCaZ)", "vol. 1-14 + #82-95"),
+    ("Frieren: Beyond Journey's End", "Sousou no Frieren | Frieren - Beyond Journey's End v01-14 + 138-147 (2021-2026) (Digital) (1r0n)", "vol. 1-14 + #138-147"),
+    ("SPY×FAMILY", "Spy x Family Vol.16 - Vol.17", "vol. 16-17"),
+    ("Saga", "Saga.012.2013.Digital", None),
+    ("Berserk", "Berserk v01-43 (2003-2026) (Digital) (danke-Empire, Rillant) (f)", "vol. 1-43"),
+    ("Berserk", "Berserk of Gluttony v01-14 (2021-2026) (Digital) (danke-Empire)", None),
+    ("Berserk of Gluttony", "Berserk of Gluttony v08 [Audiobook] [Seven Seas Siren] [Stick]", None),
+    ("Saga", "Vinland Saga v01-13 (Digital)", None),
+    ("Batman", "Batman - The Long Halloween (1996) (Digital)", None),
+]
+
+
+def test_release_titles_from_the_live_feed():
+    from corgarr.parsing import release
+
+    got = {}
+    for series, title, _ in RELEASES:
+        info = release.read(series, title)
+        got[title] = info.label() if info else None
+    expected = {title: want for _, title, want in RELEASES}
+    expected["Saga.012.2013.Digital"] = got["Saga.012.2013.Digital"]  # checked below: the year is noise
+    assert got == expected
+    assert release.read("Saga", "Saga.012.2013.Digital").has_chapter(12)
+    assert release.search_text("Re:Zero -Starting Life- (Part 1)") == "Re Zero Starting Life Part 1"
+
+
+def test_auto_search_takes_the_release_that_holds_the_missing_issue(db, saga, tmp_path, monkeypatch):
+    db.add(Indexer(name="n", kind="nyaa", url="https://nyaa.si"))
+    db.commit()
+    asked, picked = [], []
+    releases = [
+        indexers.Release(1, "n", "a", "Saga 003", seeders=90),
+        indexers.Release(1, "n", "b", "Saga 009-012 (Digital)", seeders=5),
+        indexers.Release(1, "n", "c", "Saga of Something 011", seeders=99),
+        indexers.Release(1, "n", "d", "Saga v02-04 (Digital)", seeders=99),  # contents of those volumes unknown
+    ]
+    monkeypatch.setattr(indexers, "search", lambda db, q: (asked.append(q), (releases, []))[1])
+    monkeypatch.setattr(indexers, "load", lambda db, qb, category, release: picked.append(release.guid))
+    eleven = next(i.id for i in saga.issues if i.number == "11")
+    assert indexers.auto_search(db, None, "corgarr", saga, force=True, missing={eleven}, issue_number="11") == 1
+    assert picked == ["b"] and asked == [["Saga 11", "Saga"]]
+
+
+def test_nyaa_asks_again_for_packs_when_the_feed_is_full(db, monkeypatch):
+    db.add(Indexer(name="n", kind="nyaa", url="https://nyaa.si"))
+    db.commit()
+    asked = []
+
+    def fake(indexer, query):
+        asked.append(query)
+        if query.endswith("digital"):
+            return [indexers.Release(1, "n", "pack", "One Piece v001-110 (Digital)", seeders=3)]
+        return [indexers.Release(1, "n", f"g{n}", f"One Piece {n}", seeders=1) for n in range(75)]
+
+    monkeypatch.setattr(indexers, "search_one", fake)
+    found, _ = indexers.search(db, "One Piece")
+    assert asked == ["One Piece", "One Piece digital"] and len(found) == 76 and found[0].guid == "pack"

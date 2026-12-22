@@ -15,6 +15,7 @@ from ..importer import library_import
 from ..models import (FORMATS, Collection, CollectionEntry, Edition, FormatProfile, Grab, History, Indexer, Issue,
                       LibraryFile, Request, Series, Torrent, TorrentFile, User, log)
 from ..models import sort_key
+from ..parsing import release as release_names
 from ..parsing.filename import normalize
 from ..sources import indexers, qbittorrent, suwayomi, torrent_packs
 from ..util import safe_error
@@ -526,14 +527,22 @@ def series_releases(series_id: int, issue_id: int | None = None, indexers_too: b
 
     found = []
     if indexers_too and db.query(Indexer).filter_by(enabled=True).count():
-        query = f"{series.title} {issue.number}" if issue else series.title
-        releases, indexer_errors = indexers.search(db, query)
+        releases, indexer_errors = indexers.search(db, indexers.queries(series, issue.number if issue else None))
         errors += indexer_errors
         loaded = {t.infohash for t in db.query(Torrent)}
-        for r in releases[:100]:
-            found.append(indexers.release_dict(r) | {"loaded": r.infohash in loaded,
-                                                     "matches": indexers.title_matches(series.title, r.title)})
-        found.sort(key=lambda r: (not r["matches"], -(r["seeders"] or 0)))
+        for r in releases:
+            info = release_names.read(series.title, r.title)
+            holds = None  # for one issue: yes, no, or None when the title does not settle it
+            if info and issue:
+                if issue.id in indexers.issues_in(series, info):
+                    holds = True
+                elif not info.volumes:
+                    holds = False
+            found.append(indexers.release_dict(r) | {"loaded": r.infohash in loaded, "matches": info is not None,
+                                                     "contains": info.label() if info else None, "holds": holds})
+        order = {True: 0, None: 1, False: 2}
+        found.sort(key=lambda r: (not r["matches"], order[r["holds"]], -(r["seeders"] or 0)))
+        found = found[:150]
     return {"local": local, "indexer": found, "errors": errors,
             "has_indexers": db.query(Indexer).filter_by(enabled=True).count() > 0}
 
@@ -1288,6 +1297,18 @@ def _indexer(i: Indexer) -> dict:
 
 
 def _check_indexer(body: IndexerBody):
+    from urllib.parse import parse_qs, urlsplit
+
+    body.url = body.url.strip()
+    if "://" not in body.url:
+        body.url = ("https://" if "nyaa" in body.url else "http://") + body.url
+    parts = urlsplit(body.url)
+    if (parts.hostname or "").removeprefix("www.") == "nyaa.si":
+        # Pasted as Torznab, or as the full RSS link: keep the site and the category it names.
+        category = parse_qs(parts.query).get("c", [""])[0]
+        if body.kind != "nyaa" or category:
+            body.categories = category or "3_1"
+        body.kind, body.url, body.api_key = "nyaa", "https://nyaa.si", ""
     if body.kind not in ("torznab", "nyaa"):
         raise HTTPException(422, "Kind must be torznab or nyaa")
     if not body.url.startswith(("http://", "https://")):

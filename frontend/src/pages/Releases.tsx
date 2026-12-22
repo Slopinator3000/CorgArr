@@ -9,7 +9,7 @@ type Local = {
 };
 type Found = {
   indexer_id: number; indexer: string; guid: string; title: string; size: number; seeders: number | null;
-  loaded: boolean; matches: boolean;
+  loaded: boolean; matches: boolean; contains: string | null; holds: boolean | null;
 };
 type Releases = { local: Local[]; indexer: Found[]; errors: string[]; has_indexers: boolean };
 
@@ -47,7 +47,7 @@ export default function ReleasePicker({ seriesId, issue, onClose }: {
   );
   const data = found.data;
   return (
-    <div className="my-3 rounded border border-line bg-dark/60 p-3">
+    <div>
       <div className="flex items-center gap-2">
         <h2 className="!m-0 flex-1">Torrent releases{issue ? ` for #${issue.number}` : " for the whole series"}</h2>
         <Button disabled={found.isFetching} onClick={() => found.refetch()}>{found.isFetching ? "Searching…" : "Search again"}</Button>
@@ -99,11 +99,14 @@ export default function ReleasePicker({ seriesId, issue, onClose }: {
                   </p>
                   <div className="max-h-80 overflow-y-auto">
                     <table className="w-full">
-                      <thead><tr><th>Release</th><th>Indexer</th><th>Size</th><th>Seeders</th><th /></tr></thead>
+                      <thead><tr><th>Release</th><th>Contains</th><th>Indexer</th><th>Size</th><th>Seeders</th><th /></tr></thead>
                       <tbody>
                         {data.indexer.map((r) => (
-                          <tr key={`${r.indexer_id}|${r.guid}`} className={r.matches ? "" : "opacity-60"}>
-                            <td className="break-all">{r.title}{!r.matches && <span className="text-xs text-muted"> (name does not match the series)</span>}</td>
+                          <tr key={`${r.indexer_id}|${r.guid}`} className={r.matches && r.holds !== false ? "" : "opacity-60"}>
+                            <td className="break-all">{r.title}{!r.matches && <span className="text-xs text-muted"> (another series, or not a comic)</span>}</td>
+                            <td className={r.holds ? "text-success" : "text-muted"}>
+                              {r.contains}{issue && r.matches && (r.holds ? ` (has #${issue.number})` : r.holds === null ? " (volume contents not set)" : "")}
+                            </td>
                             <td className="text-muted">{r.indexer}</td>
                             <td className="whitespace-nowrap text-muted">{r.size ? bytes(r.size) : ""}</td>
                             <td className={r.seeders === 0 ? "text-error" : "text-muted"}>{r.seeders ?? ""}</td>

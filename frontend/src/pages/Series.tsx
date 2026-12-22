@@ -3,7 +3,7 @@ import { useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import { api, FORMAT_LABEL, type Edition, type Profile, type SeriesDetail } from "../api";
 import { useUser } from "../main";
-import { Badge, Button, Empty, ErrorNote, post, useAction } from "../ui";
+import { Badge, Button, Dialog, Empty, ErrorNote, post, useAction } from "../ui";
 import ReleasePicker, { searchSummary } from "./Releases";
 import SuwayomiTab from "./SuwayomiTab";
 
@@ -95,8 +95,9 @@ export default function Series() {
   const [removing, setRemoving] = useState<null | "keep" | "recycle" | "delete">(null);  // the open removal choice
   const remove = useAction(() => api(`/series/${id}?files=${removing ?? "keep"}`, { method: "DELETE" }).then(() => navigate("/library")), [["series"]]);
   // Search: automatic picks the best release itself; interactive lists them all to choose from.
-  const [tab, setTab] = useState<"issues" | "torrents" | "suwayomi">("issues");
-  const [picking, setPicking] = useState<{ id: number; number: string } | null>(null);  // one issue, in the Torrents tab
+  const [tab, setTab] = useState<"issues" | "editions">("issues");
+  const [picking, setPicking] = useState<"series" | { id: number; number: string } | null>(null);  // the open torrent search
+  const [linking, setLinking] = useState(false);  // the open Suwayomi dialog
   const [found, setFound] = useState<string | null>(null);
   const [searching, setSearching] = useState<number | "series" | null>(null);
   const search = useAction(
@@ -135,6 +136,10 @@ export default function Series() {
                 </select>
                 <Button disabled={searching !== null} title="Find and download the best release for every monitored issue"
                   onClick={() => search.mutate()}>{searching === "series" ? "Searching…" : "Search monitored"}</Button>
+                <Button title="List torrent releases and choose by hand" onClick={() => setPicking("series")}>Interactive search</Button>
+                <Button title="Link this series to a Suwayomi source, or download from the linked one" onClick={() => setLinking(true)}>
+                  {s.suwayomi_manga_id ? "Suwayomi (linked)" : "Link Suwayomi"}
+                </Button>
                 <Button disabled={refresh.isPending} onClick={() => refresh.mutate()}>{refresh.isPending ? "Refreshing…" : "Refresh metadata"}</Button>
                 <Button tone="danger" onClick={() => setRemoving(removing ? null : "keep")}>Remove</Button>
               </>
@@ -171,25 +176,26 @@ export default function Series() {
         </div>
       </div>
 
-      {admin && (
-        <div role="tablist" className="mt-5 flex gap-1 overflow-x-auto overflow-y-hidden border-b border-line">
-          {([["issues", `${unit}s`], ["torrents", "Torrents"], ["suwayomi", s.suwayomi_manga_id ? "Suwayomi (linked)" : "Suwayomi"]] as const).map(([key, label]) => (
-            <button key={key} role="tab" aria-selected={tab === key} onClick={() => setTab(key)}
-              className={`whitespace-nowrap border-b-2 px-3 py-2 text-sm ${tab === key ? "border-brand text-brand" : "border-transparent text-muted hover:text-ink"}`}>
-              {label}
-            </button>
-          ))}
-        </div>
+      {picking && (
+        <Dialog title={picking === "series" ? `Torrents: ${s.title}` : `Torrents: ${s.title} #${picking.number}`} onClose={() => setPicking(null)}>
+          <ReleasePicker key={picking === "series" ? "series" : picking.id} seriesId={s.id} issue={picking === "series" ? undefined : picking}
+            onClose={picking === "series" ? undefined : () => setPicking("series")} />
+        </Dialog>
+      )}
+      {linking && (
+        <Dialog title={`Suwayomi: ${s.title}`} onClose={() => setLinking(false)}><SuwayomiTab series={s} /></Dialog>
       )}
 
-      {admin && tab === "torrents" && (
-        <ReleasePicker key={picking?.id ?? "series"} seriesId={s.id} issue={picking ?? undefined}
-          onClose={picking ? () => setPicking(null) : undefined} />
-      )}
-      {admin && tab === "suwayomi" && <div className="pt-4"><SuwayomiTab series={s} /></div>}
+      <div role="tablist" className="mt-5 flex gap-1 overflow-x-auto overflow-y-hidden border-b border-line">
+        {([["issues", `${unit}s (${s.issues.length})`], ["editions", `Collected editions (${s.editions.length})`]] as const).map(([key, label]) => (
+          <button key={key} role="tab" aria-selected={tab === key} onClick={() => setTab(key)}
+            className={`whitespace-nowrap border-b-2 px-3 py-2 text-sm ${tab === key ? "border-brand text-brand" : "border-transparent text-muted hover:text-ink"}`}>
+            {label}
+          </button>
+        ))}
+      </div>
 
-      {(!admin || tab === "issues") && (<>
-      <h2>Collected editions</h2>
+      {tab === "editions" && (<div className="pt-3">
       {s.editions.length === 0
         ? <Empty>No collected editions yet.{admin && " Add one below so packs with trades or volumes can be matched."}</Empty>
         : (
@@ -199,8 +205,9 @@ export default function Series() {
           </table>
         )}
       {admin && <EditionForm series={s} />}
+      </div>)}
 
-      <h2>{unit}s</h2>
+      {tab === "issues" && (<div className="pt-3">
       {s.issues.length === 0
         ? <Empty>The metadata source lists no {unit.toLowerCase()}s for this series.</Empty>
         : (
@@ -229,7 +236,7 @@ export default function Series() {
                         {searching === i.id ? "…" : "Auto"}
                       </Button>{" "}
                       <Button title={`List releases for ${unit.toLowerCase()} ${i.number} and choose by hand`} aria-label={`Interactive search for ${i.number}`}
-                        onClick={() => { setPicking({ id: i.id, number: i.number }); setTab("torrents"); window.scrollTo({ top: 0, behavior: "smooth" }); }}>
+                        onClick={() => { setPicking({ id: i.id, number: i.number }); }}>
                         Pick
                       </Button>
                     </td>
@@ -239,7 +246,7 @@ export default function Series() {
             </tbody>
           </table>
         )}
-      </>)}
+      </div>)}
     </>
   );
 }
